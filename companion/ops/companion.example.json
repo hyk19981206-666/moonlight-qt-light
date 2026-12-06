@@ -1,0 +1,13 @@
+{
+  "listenAddress": "127.0.0.1",
+  "port": 48021,
+  "sunshineConfig": "C:\\Program Files\\Sunshine\\config\\sunshine.conf",
+  "sunshineState": "C:\\Program Files\\Sunshine\\config\\sunshine_state.json",
+  "journalDirectory": "C:\\ProgramData\\MoonlightUUCompanion\\journal",
+  "serverStoreLocation": "LocalMachine",
+  "serverStoreThumbprint": "",
+  "serverCertificatePem": "",
+  "serverPrivateKeyPem": "",
+  "writableMappingIds": [],
+  "clientWritableMappingIds": {}
+}
