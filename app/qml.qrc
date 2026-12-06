@@ -32,6 +32,7 @@
         <file>gui/CliPair.qml</file>
         <file>gui/theme/qmldir</file>
         <file>gui/theme/Theme.qml</file>
+        <file>gui/theme/UuTheme.qml</file>
         <file>gui/theme/Panel.qml</file>
         <file>gui/theme/FocusRing.qml</file>
         <file>gui/theme/MicroLabel.qml</file>
@@ -65,5 +66,33 @@
         <file>gui/settings/TechPhrase.qml</file>
         <file>gui/settings/EcosystemCapabilityGroup.qml</file>
         <file>gui/settings/CommunityLicenseNotice.qml</file>
+        <file>gui/uu/qmldir</file>
+        <file>gui/uu/UuIcon.qml</file>
+        <file>gui/uu/UuTitleBar.qml</file>
+        <file>gui/uu/UuSidebarItem.qml</file>
+        <file>gui/uu/UuSidebar.qml</file>
+        <file>gui/uu/UuStatusBadge.qml</file>
+        <file>gui/uu/UuDeviceDetailPane.qml</file>
+        <file>gui/uu/UuAllDevicesPane.qml</file>
+        <file>gui/uu/UuDeviceActionMenu.qml</file>
+        <file>gui/uu/UuSettingRowFrame.qml</file>
+        <file>gui/uu/UuSettingsTabs.qml</file>
+        <file>gui/uu/UuSettingsCard.qml</file>
+        <file>gui/uu/UuToggleRow.qml</file>
+        <file>gui/uu/UuChoiceRow.qml</file>
+        <file>gui/uu/UuShortcutRow.qml</file>
+        <file>gui/uu/UuActionRow.qml</file>
+        <file>gui/uu/UuDialog.qml</file>
+        <file>gui/uu/UuMainWorkspace.qml</file>
+        <file>gui/uu/UuSettingsGeneralTab.qml</file>
+        <file>gui/uu/UuSettingsSecurityTab.qml</file>
+        <file>gui/uu/UuSettingsKeyboardTab.qml</file>
+        <file>gui/uu/UuSettingsNetworkTab.qml</file>
+        <file>gui/uu/UuPowerConfirmDialog.qml</file>
+        <file>gui/uu/UuPowerSetupGuideDialog.qml</file>
+        <file>gui/uu/UuFileTransferWindow.qml</file>
+        <file>gui/uu/UuMoreToolsDialog.qml</file>
+        <file>gui/uu/UuBackgroundLoader.qml</file>
+        <file>gui/uu/UuPreviewShell.qml</file>
     </qresource>
 </RCC>

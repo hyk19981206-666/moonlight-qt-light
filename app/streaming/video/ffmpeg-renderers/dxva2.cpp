@@ -4,6 +4,7 @@
 
 #include <initguid.h>
 #include "dxva2.h"
+#include "streaming/video/streamviewportgeometry.h"
 #include "dxutil.h"
 #include "utils.h"
 #include "../ffmpeg.h"
@@ -583,6 +584,7 @@ bool DXVA2Renderer::initialize(PDECODER_PARAMETERS params)
 #endif
 
     m_VideoFormat = params->videoFormat;
+    m_TopViewportInsetPx = qMax(0, params->topViewportInsetPx);
 
     if (!initializeDevice(params->window, params->enableVsync)) {
         return false;
@@ -909,21 +911,16 @@ void DXVA2Renderer::renderFrame(AVFrame *frame)
     sample.SampleFormat = m_Desc.SampleFormat;
     sample.PlanarAlpha = DXVA2_Fixed32OpaqueAlpha();
 
-    // Center in frame and preserve aspect ratio
-    SDL_Rect src, dst;
-    src.x = src.y = 0;
-    src.w = frame->width;
-    src.h = frame->height;
-    dst.x = dst.y = 0;
-    dst.w = m_DisplayWidth;
-    dst.h = m_DisplayHeight;
+    // Center in the available video area below any top control bar and preserve aspect ratio
+    const auto layout = StreamViewportGeometry::computeWithExplicitTopInset(
+        m_DisplayWidth, m_DisplayHeight,
+        frame->width, frame->height,
+        m_TopViewportInsetPx, false);
 
-    StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
-
-    sample.DstRect.left = dst.x;
-    sample.DstRect.right = dst.x + dst.w;
-    sample.DstRect.top = dst.y;
-    sample.DstRect.bottom = dst.y + dst.h;
+    sample.DstRect.left = layout.videoRect.x();
+    sample.DstRect.right = layout.videoRect.x() + layout.videoRect.width();
+    sample.DstRect.top = layout.videoRect.y();
+    sample.DstRect.bottom = layout.videoRect.y() + layout.videoRect.height();
 
     DXVA2_VideoProcessBltParams bltParams = {};
 

@@ -1,4 +1,5 @@
 singleton Theme 1.0 Theme.qml
+singleton UuTheme 1.0 UuTheme.qml
 
 Panel 1.0 Panel.qml
 FocusRing 1.0 FocusRing.qml

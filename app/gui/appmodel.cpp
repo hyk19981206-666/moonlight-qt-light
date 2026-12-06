@@ -37,16 +37,60 @@ AppModel::AppModel(QObject *parent)
 
 void AppModel::initialize(ComputerManager* computerManager, int computerIndex, bool showHiddenGames)
 {
+    const auto computers = computerManager->getComputers();
+    initializeForHost(computerManager,
+                      computerIndex >= 0 && computerIndex < computers.size() ? computers.at(computerIndex)->uuid : QString(),
+                      showHiddenGames);
+}
+
+bool AppModel::initializeForHost(ComputerManager* computerManager, const QString& hostUuid, bool showHiddenGames)
+{
+    if (m_ComputerManager) {
+        disconnect(m_ComputerManager, nullptr, this, nullptr);
+    }
+    updateAppList({});
     m_ComputerManager = computerManager;
+    m_HostUuid = hostUuid;
+    m_HostInstance = 0;
+    m_CurrentGameId = 0;
+    m_ShowHiddenGames = showHiddenGames;
     connect(m_ComputerManager, &ComputerManager::computerStateChanged,
             this, &AppModel::handleComputerStateChanged);
+    connect(m_ComputerManager, &ComputerManager::hostRemovalStarted,
+            this, &AppModel::handleHostRemoval);
 
-    Q_ASSERT(computerIndex < m_ComputerManager->getComputers().count());
-    m_Computer = m_ComputerManager->getComputers().at(computerIndex);
-    m_CurrentGameId = m_Computer->currentGameId;
-    m_ShowHiddenGames = showHiddenGames;
+    const auto* host = m_ComputerManager->getComputerByUuid(m_HostUuid);
+    if (!host) {
+        return false;
+    }
+    m_HostInstance = host->instanceId();
+    QReadLocker lock(&host->lock);
+    m_CurrentGameId = host->currentGameId;
+    const auto apps = host->appList;
+    lock.unlock();
+    updateAppList(apps);
+    return true;
+}
 
-    updateAppList(m_Computer->appList);
+NvComputer* AppModel::computer() const
+{
+    auto* host = m_HostInstance ? m_ComputerManager->getComputerByUuid(m_HostUuid) : nullptr;
+    return host && host->instanceId() == m_HostInstance ? host : nullptr;
+}
+
+bool AppModel::isAppRow(int row) const
+{
+    return row >= 0 && row < m_VisibleApps.size();
+}
+
+void AppModel::handleHostRemoval()
+{
+    if (m_HostInstance && !computer()) {
+        m_HostInstance = 0;
+        m_CurrentGameId = 0;
+        updateAppList({});
+        emit computerLost();
+    }
 }
 
 int AppModel::getRunningAppId()
@@ -69,38 +113,48 @@ QString AppModel::getRunningAppName()
 
 Session* AppModel::createSessionForApp(int appIndex, const QString& displayId)
 {
-    Q_ASSERT(appIndex < m_VisibleApps.count());
+    auto* host = computer();
+    if (!host || !isAppRow(appIndex)) {
+        return nullptr;
+    }
     NvApp app = m_VisibleApps.at(appIndex);
 
     if (displayId == QStringLiteral("vdd")) {
-        return new Session(m_Computer, app, nullptr, QString(), true);
+        return new Session(host, app, nullptr, QString(), true);
     }
     if (!displayId.isEmpty()) {
-        return new Session(m_Computer, app, nullptr, displayId, false);
+        return new Session(host, app, nullptr, displayId, false);
     }
 
-    return new Session(m_Computer, app);
+    return new Session(host, app);
 }
 
 int AppModel::getPhysicalDisplayMode() const
 {
-    if (!m_Computer) {
+    auto* host = computer();
+    if (!host) {
         return static_cast<int>(HostPhysicalDisplayMode::FollowHost);
     }
-    QReadLocker lock(&m_Computer->lock);
-    return static_cast<int>(m_Computer->physicalDisplayMode);
+    QReadLocker lock(&host->lock);
+    return static_cast<int>(host->physicalDisplayMode);
 }
 
 QVariantList AppModel::getDisplayList()
 {
     QVariantList displays;
 
-    if (!m_Computer || m_Computer->activeAddress.isNull()) {
+    auto* host = computer();
+    if (!host) {
         return displays;
     }
 
     try {
-        NvHTTP http(m_Computer);
+        QReadLocker lock(&host->lock);
+        if (host->activeAddress.isNull()) {
+            return displays;
+        }
+        NvHTTP http(host);
+        lock.unlock();
         displays = http.getDisplays();
     } catch (...) {
         qWarning() << "Failed to get display list";
@@ -132,21 +186,28 @@ int AppModel::rowCount(const QModelIndex &parent) const
 
 QVariant AppModel::data(const QModelIndex &index, int role) const
 {
-    if (!index.isValid())
+    if (index.model() != this || index.column() != 0 || !isAppRow(index.row()))
         return QVariant();
 
-    Q_ASSERT(index.row() < m_VisibleApps.count());
     NvApp app = m_VisibleApps.at(index.row());
 
     switch (role)
     {
     case NameRole:
         return app.name;
-    case RunningRole:
-        return m_Computer->currentGameId == app.id;
-    case BoxArtRole:
+    case RunningRole: {
+        const auto* host = computer();
+        if (!host) {
+            return false;
+        }
+        QReadLocker lock(&host->lock);
+        return host->currentGameId == app.id;
+    }
+    case BoxArtRole: {
+        auto* host = computer();
         // FIXME: const-correctness
-        return const_cast<BoxArtManager&>(m_BoxArtManager).loadBoxArt(m_Computer, app);
+        return host ? const_cast<BoxArtManager&>(m_BoxArtManager).loadBoxArt(host, app) : QUrl();
+    }
     case HiddenRole:
         return app.hidden;
     case AppIdRole:
@@ -177,7 +238,9 @@ QHash<int, QByteArray> AppModel::roleNames() const
 
 void AppModel::quitRunningApp()
 {
-    m_ComputerManager->quitRunningApp(m_Computer);
+    if (auto* host = computer()) {
+        m_ComputerManager->quitRunningApp(host);
+    }
 }
 
 bool AppModel::isAppCurrentlyVisible(const NvApp& app)
@@ -224,13 +287,16 @@ void AppModel::updateAppList(QVector<NvApp> newList)
 
 void AppModel::setAppHidden(int appIndex, bool hidden)
 {
-    Q_ASSERT(appIndex < m_VisibleApps.count());
+    auto* host = computer();
+    if (!host || !isAppRow(appIndex)) {
+        return;
+    }
     int appId = m_VisibleApps.at(appIndex).id;
 
     {
-        QWriteLocker lock(&m_Computer->lock);
+        QWriteLocker lock(&host->lock);
 
-        for (NvApp& app : m_Computer->appList) {
+        for (NvApp& app : host->appList) {
             if (app.id == appId) {
                 app.hidden = hidden;
                 break;
@@ -238,18 +304,21 @@ void AppModel::setAppHidden(int appIndex, bool hidden)
         }
     }
 
-    m_ComputerManager->clientSideAttributeUpdated(m_Computer);
+    m_ComputerManager->clientSideAttributeUpdated(host);
 }
 
 void AppModel::setAppDirectLaunch(int appIndex, bool directLaunch)
 {
-    Q_ASSERT(appIndex < m_VisibleApps.count());
+    auto* host = computer();
+    if (!host || !isAppRow(appIndex)) {
+        return;
+    }
     int appId = m_VisibleApps.at(appIndex).id;
 
     {
-        QWriteLocker lock(&m_Computer->lock);
+        QWriteLocker lock(&host->lock);
 
-        for (NvApp& app : m_Computer->appList) {
+        for (NvApp& app : host->appList) {
             if (directLaunch) {
                 // We must clear direct launch from all other apps
                 // to set it on the new app.
@@ -264,12 +333,12 @@ void AppModel::setAppDirectLaunch(int appIndex, bool directLaunch)
         }
     }
 
-    m_ComputerManager->clientSideAttributeUpdated(m_Computer);
+    m_ComputerManager->clientSideAttributeUpdated(host);
 }
 
 QVariantList AppModel::getConnectionAddresses()
 {
-    return buildConnectionAddressList(m_Computer);
+    return buildConnectionAddressList(computer());
 }
 
 QVariantList AppModel::buildConnectionAddressList(NvComputer* computer)
@@ -327,19 +396,14 @@ QVariantList AppModel::buildConnectionAddressList(NvComputer* computer)
 
 bool AppModel::hasMultipleConnectionAddresses()
 {
-    if (!m_Computer) {
-        return false;
-    }
-    return m_Computer->uniqueAddresses().count() > 1;
+    auto* host = computer();
+    return host && host->uniqueAddresses().count() > 1;
 }
 
 bool AppModel::setActiveAddress(QString address, int port)
 {
-    if (!m_Computer) {
-        return false;
-    }
-
-    if (address.isEmpty() || port <= 0) {
+    auto* host = computer();
+    if (!host || address.isEmpty() || port <= 0 || port > 65535) {
         return false;
     }
 
@@ -347,7 +411,7 @@ bool AppModel::setActiveAddress(QString address, int port)
 
     // Verify the address is one of the known addresses
     bool found = false;
-    for (const NvAddress& addr : m_Computer->uniqueAddresses()) {
+    for (const NvAddress& addr : host->uniqueAddresses()) {
         if (addr == selectedAddress) {
             found = true;
             break;
@@ -358,31 +422,30 @@ bool AppModel::setActiveAddress(QString address, int port)
         return false;
     }
 
-    m_Computer->pinAddress(selectedAddress);
+    host->pinAddress(selectedAddress);
 
     return true;
 }
 
 bool AppModel::resetToAutomaticAddress()
 {
-    if (!m_Computer) {
-        return false;
-    }
-
-    return m_Computer->resetToAutomaticAddress();
+    auto* host = computer();
+    return host && host->resetToAutomaticAddress();
 }
 
 void AppModel::handleComputerStateChanged(NvComputer* computer)
 {
     // Ignore updates for computers that aren't ours
-    if (computer != m_Computer) {
+    if (computer != this->computer()) {
         return;
     }
 
+    QReadLocker lock(&computer->lock);
     // If the computer has gone offline or we've been unpaired,
     // signal the UI so we can go back to the PC view.
-    if (m_Computer->state == NvComputer::CS_OFFLINE ||
-            m_Computer->pairState == NvComputer::PS_NOT_PAIRED) {
+    if (computer->state == NvComputer::CS_OFFLINE ||
+            computer->pairState == NvComputer::PS_NOT_PAIRED) {
+        lock.unlock();
         emit computerLost();
         return;
     }
@@ -390,37 +453,12 @@ void AppModel::handleComputerStateChanged(NvComputer* computer)
     // First, process additions/removals from the app list. This
     // is required because the new game may now be running, so
     // we can't check that first.
-    if (computer->appList != m_AllApps) {
-        updateAppList(computer->appList);
+    const auto apps = computer->appList;
+    lock.unlock();
+    if (apps != m_AllApps) {
+        updateAppList(apps);
     }
-
-    // Finally, process changes to the active app
-    if (computer->currentGameId != m_CurrentGameId) {
-        // First, invalidate the running state of newly running game
-        for (int i = 0; i < m_VisibleApps.count(); i++) {
-            if (m_VisibleApps[i].id == computer->currentGameId) {
-                emit dataChanged(createIndex(i, 0),
-                                 createIndex(i, 0),
-                                 QVector<int>() << RunningRole);
-                break;
-            }
-        }
-
-        // Next, invalidate the running state of the old game (if it exists)
-        if (m_CurrentGameId != 0) {
-            for (int i = 0; i < m_VisibleApps.count(); i++) {
-                if (m_VisibleApps[i].id == m_CurrentGameId) {
-                    emit dataChanged(createIndex(i, 0),
-                                     createIndex(i, 0),
-                                     QVector<int>() << RunningRole);
-                    break;
-                }
-            }
-        }
-
-        // Now update our internal state
-        m_CurrentGameId = m_Computer->currentGameId;
-    }
+    forceSyncCurrentGame();
 }
 
 void AppModel::forceSyncCurrentGame()
@@ -431,14 +469,15 @@ void AppModel::forceSyncCurrentGame()
     // cases where the polling thread updated NvComputer through a path
     // that didn't reach our slot (e.g. mDNS PendingAddTask fold or a
     // signal dropped due to receiver-side lifecycle timing).
-    if (m_Computer == nullptr) {
+    const auto* host = computer();
+    if (!host) {
         return;
     }
 
     int currentGameId;
     {
-        QReadLocker lock(&m_Computer->lock);
-        currentGameId = m_Computer->currentGameId;
+        QReadLocker lock(&host->lock);
+        currentGameId = host->currentGameId;
     }
 
     if (currentGameId == m_CurrentGameId) {
@@ -472,7 +511,9 @@ void AppModel::forceSyncCurrentGame()
 
 void AppModel::handleBoxArtLoaded(NvComputer* computer, NvApp app, QUrl /* image */)
 {
-    Q_ASSERT(computer == m_Computer);
+    if (computer != this->computer()) {
+        return;
+    }
 
     int index = m_VisibleApps.indexOf(app);
 

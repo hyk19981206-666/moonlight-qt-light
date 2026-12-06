@@ -9,8 +9,13 @@
 #include <QFileInfo>
 #include <QImage>
 #include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSettings>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QStandardPaths>
@@ -23,6 +28,17 @@
 #include <memory>
 
 namespace {
+
+bool isNetworkUrl(const QUrl &url)
+{
+    return url.isValid() && !url.host().isEmpty() &&
+           (url.scheme() == "http" || url.scheme() == "https");
+}
+
+bool allowsBackgroundHop(const QUrl &from, const QUrl &to)
+{
+    return isNetworkUrl(to) && (from.scheme() != "https" || to.scheme() == "https");
+}
 
 QString localPathFromUrlOrPath(const QString &value)
 {
@@ -98,6 +114,42 @@ QString originalFormatDestination(const QUrl &requestedUrl, const QString &exten
     }
     return path;
 }
+
+QUrl extractBingWallpaperImageUrl(const QByteArray &payload, const QUrl &baseUrl)
+{
+    const QByteArray trimmed = payload.trimmed();
+    if (!trimmed.startsWith('{')) {
+        return {};
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(trimmed, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+        return {};
+    }
+
+    const QJsonValue imagesVal = doc.object().value(QStringLiteral("images"));
+    if (!imagesVal.isArray()) {
+        return {};
+    }
+    const QJsonArray images = imagesVal.toArray();
+    if (images.isEmpty() || !images.first().isObject()) {
+        return {};
+    }
+
+    const QString rawUrl = images.first().toObject().value(QStringLiteral("url")).toString().trimmed();
+    if (rawUrl.isEmpty()) {
+        return {};
+    }
+
+    const QUrl parsed(rawUrl);
+    if (!parsed.isValid()) {
+        return {};
+    }
+
+    QUrl resolved = parsed.isRelative() ? baseUrl.resolved(parsed) : parsed;
+    return allowsBackgroundHop(baseUrl, resolved) ? resolved : QUrl();
+}
 }
 
 #ifdef Q_OS_WIN
@@ -107,8 +159,13 @@ QString originalFormatDestination(const QUrl &requestedUrl, const QString &exten
 #endif
 
 ImageUtils::ImageUtils(QObject *parent)
-    : QObject(parent),
-      m_backgroundNetworkManager(this)
+    : ImageUtils(parent, WallpaperNetwork{})
+{
+}
+
+ImageUtils::ImageUtils(QObject *parent, const WallpaperNetwork &wallpaperNetwork)
+    : QObject(parent), m_wallpaperNetwork(wallpaperNetwork),
+      m_backgroundNetworkManager(wallpaperNetwork, this)
 {
 }
 
@@ -225,7 +282,7 @@ bool ImageUtils::prepareBackgroundExport(const QString &imageUrl)
     const QByteArray digest = QCryptographicHash::hash(bytes, QCryptographicHash::Md5);
     if (original.error() != QFileDevice::NoError || bytes.isEmpty() ||
         bytes.size() > 20 * 1024 * 1024 || digest != found->originalDigest ||
-        !PipwReviewIndex::bundled().accepts(digest, found->phone)) {
+        !m_wallpaperNetwork.reviewIndex().accepts(digest, found->phone)) {
         emit saveCompleted(
             false,
             tr("The background image is no longer available. Please refresh it and try again."));
@@ -260,6 +317,75 @@ bool ImageUtils::isPipwSource(const QString &url) const
     return PipwUrlPolicy::handles(QUrl(url));
 }
 
+QString ImageUtils::localFileUrl(const QString &path) const
+{
+    const QString localPath = localPathFromUrlOrPath(path);
+    return localPath.isEmpty() ? QString() : QUrl::fromLocalFile(localPath).toString(QUrl::FullyEncoded);
+}
+
+bool ImageUtils::isDecodableBackground(const QString &path) const
+{
+    const QString localPath = localPathFromUrlOrPath(path);
+    const QFileInfo info(localPath);
+    return !localPath.isEmpty() && info.isFile() && !QImageReader(localPath).read().isNull();
+}
+
+QVariantMap ImageUtils::readBackgroundCache(const QString &category) const
+{
+    QSettings settings;
+    if (!category.isEmpty())
+        settings.beginGroup(category);
+    return {
+        { "path", settings.value("cachedImagePath").toString() },
+        { "sourceKey", settings.value("cachedSourceKey").toString() },
+        { "refreshedAt", settings.value("lastRefreshTime", 0).toDouble() }
+    };
+}
+
+bool ImageUtils::writeBackgroundCache(const QString &category, const QString &path,
+                                     const QString &sourceKey, double refreshedAt,
+                                     bool migrated) const
+{
+    QSettings settings;
+    if (category.isEmpty() || !settings.isWritable())
+        return false;
+    settings.beginGroup(category);
+    settings.setValue("cachedImagePath", path);
+    settings.setValue("cachedSourceKey", sourceKey);
+    settings.setValue("lastRefreshTime", refreshedAt);
+    settings.sync();
+    if (settings.status() != QSettings::NoError)
+        return false;
+    if (migrated) {
+        settings.setValue("legacyCacheMigrated", true);
+        settings.sync();
+    }
+    return settings.status() == QSettings::NoError;
+}
+
+QString ImageUtils::backgroundSourceToken(const QString &sourceKey) const
+{
+    const int separator = sourceKey.indexOf(':');
+    const QString prefix = sourceKey.left(separator);
+    if (prefix != "api" && prefix != "pipw-reviewed-v1")
+        return sourceKey;
+    const auto hash = QCryptographicHash::hash(sourceKey.toUtf8(), QCryptographicHash::Sha256);
+    return prefix + ":" + QString::fromLatin1(hash.toHex());
+}
+
+QString ImageUtils::backgroundProvider(const QString &url) const
+{
+    const QUrl target(url);
+    if (PipwUrlPolicy::handles(target))
+        return "pipw";
+    if (target.host() == "picsum.photos")
+        return "picsum";
+    if ((target.host() == "bing.com" || target.host().endsWith(".bing.com")) &&
+        target.path().endsWith("/HPImageArchive.aspx", Qt::CaseInsensitive))
+        return "bing";
+    return "custom";
+}
+
 bool ImageUtils::isReviewedBackground(const QString &path, const QString &apiUrl)
 {
     const bool phone = QUrlQuery(QUrl(apiUrl)).queryItemValue("phone") == "true";
@@ -273,7 +399,7 @@ bool ImageUtils::isReviewedBackground(const QString &path, const QString &apiUrl
     QCryptographicHash digest(QCryptographicHash::Md5);
     if (!original.open(QIODevice::ReadOnly) || original.size() > 20 * 1024 * 1024 ||
         !digest.addData(&original) || digest.result() != found->originalDigest ||
-        !PipwReviewIndex::bundled().accepts(digest.result(), found->phone))
+        !m_wallpaperNetwork.reviewIndex().accepts(digest.result(), found->phone))
         return false;
     digest.reset();
     if (preview.open(QIODevice::ReadOnly) && digest.addData(&preview) &&
@@ -283,13 +409,19 @@ bool ImageUtils::isReviewedBackground(const QString &path, const QString &apiUrl
     return restoreReviewedBackground(path, phone);
 }
 
+QString ImageUtils::wallpaperCacheDirectory() const
+{
+    return m_wallpaperNetwork.cacheDirectory.isEmpty()
+        ? QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/vplus-backgrounds"
+        : m_wallpaperNetwork.cacheDirectory;
+}
+
 bool ImageUtils::restoreReviewedBackground(const QString &path, bool phone)
 {
     // A disk filename is only a lookup key, never evidence of approval. Check
     // the original against the current index and derive the preview again.
     const QFileInfo previewInfo(path);
-    const QDir cache(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) +
-                     "/vplus-backgrounds");
+    const QDir cache(wallpaperCacheDirectory());
     const QRegularExpression namePattern("^pipw-preview-(pc|phone)-([0-9a-f]{32})\\.jpg$");
     const auto match = namePattern.match(previewInfo.fileName());
     if (!previewInfo.isAbsolute() || previewInfo.isSymLink() || cache.canonicalPath().isEmpty() ||
@@ -297,7 +429,7 @@ bool ImageUtils::restoreReviewedBackground(const QString &path, bool phone)
         (match.captured(1) == "phone") != phone)
         return false;
     const QByteArray expectedDigest = QByteArray::fromHex(match.captured(2).toLatin1());
-    if (!PipwReviewIndex::bundled().accepts(expectedDigest, phone))
+    if (!m_wallpaperNetwork.reviewIndex().accepts(expectedDigest, phone))
         return false;
     const QString originalBase = "pipw-original-" + match.captured(1) + "-" + match.captured(2);
     const QStringList extensions = { "jpg", "jpeg", "png", "webp", "avif", "gif", "bmp" };
@@ -315,7 +447,8 @@ bool ImageUtils::restoreReviewedBackground(const QString &path, bool phone)
             QCryptographicHash::hash(bytes, QCryptographicHash::Md5) != expectedDigest ||
             reviewedImageExtension(bytes) != extension)
             continue;
-        const QString rebuiltPath = decodeAndSaveBackground(bytes, true);
+        QString failureStage;
+        const QString rebuiltPath = decodeAndSaveBackground(bytes, true, cache.absolutePath(), failureStage);
         if (rebuiltPath.isEmpty())
             return false;
         QFile rebuilt(rebuiltPath);
@@ -348,9 +481,17 @@ void ImageUtils::cancelBackgroundFetch()
         m_backgroundReply.clear();
     }
     m_backgroundFetchInProgress = false;
+    m_backgroundJsonRedirected = false;
+    m_backgroundRequestUrl = QUrl();
 }
 
 bool ImageUtils::fetchAndSaveRandomBackground(const QString &apiUrl)
+{
+    return fetchBackgroundForSource(apiUrl, 0, {});
+}
+
+bool ImageUtils::fetchBackgroundForSource(const QString &apiUrl, int generation,
+                                         const QString &sourceKey)
 {
     if (m_backgroundFetchInProgress) {
         emit backgroundBusy();
@@ -358,31 +499,35 @@ bool ImageUtils::fetchAndSaveRandomBackground(const QString &apiUrl)
     }
 
     cancelBackgroundFetch();
+    m_requestGeneration = generation;
+    m_requestSourceKey = sourceKey;
     m_backgroundApiUrl = QUrl(apiUrl);
-    if (!m_backgroundApiUrl.isValid() ||
-            (m_backgroundApiUrl.scheme() != QStringLiteral("http") &&
-             m_backgroundApiUrl.scheme() != QStringLiteral("https"))) {
-        // Keep signal delivery asynchronous like a real network failure. This
-        // lets QML record which source the failed request belonged to first.
+    m_backgroundRequestUrl = m_backgroundApiUrl;
+    m_backgroundRedirects = 0;
+    m_backgroundFetchInProgress = true;
+    if (!isNetworkUrl(m_backgroundApiUrl)) {
         const quint64 generation = m_backgroundGeneration;
         QTimer::singleShot(0, this, [this, generation]() {
             if (generation == m_backgroundGeneration)
-                emit backgroundError(tr("Invalid background image URL"));
+                failBackground("network", tr("Invalid background image URL"));
         });
         return false;
     }
 
     m_backgroundAttempt = 0;
-    m_backgroundFetchInProgress = true;
     if (PipwUrlPolicy::handles(m_backgroundApiUrl)) {
-        auto *downloader = new PipwBackgroundDownloader(this);
+        auto *downloader = new PipwBackgroundDownloader(this, m_wallpaperNetwork);
+        const quint64 generation = m_backgroundGeneration;
         m_pipwDownloader = downloader;
         connect(downloader, &PipwBackgroundDownloader::ready, this,
-                [this](const QByteArray &bytes) { decodeBackground(bytes, true); });
+                [this, generation](const QByteArray &bytes) {
+                    if (generation == m_backgroundGeneration)
+                        decodeBackground(bytes, true);
+                });
         connect(downloader, &PipwBackgroundDownloader::failed, this,
-                [this](const QString &message) {
-                    m_backgroundFetchInProgress = false;
-                    emit backgroundError(message);
+                [this, generation](const QString &stage, const QString &message) {
+                    if (generation == m_backgroundGeneration)
+                        failBackground(stage, message);
                 });
         downloader->start(m_backgroundApiUrl);
         return true;
@@ -394,54 +539,98 @@ bool ImageUtils::fetchAndSaveRandomBackground(const QString &apiUrl)
 void ImageUtils::startBackgroundRequest()
 {
     ++m_backgroundAttempt;
+    const quint64 generation = m_backgroundGeneration;
+    const QUrl targetUrl = m_backgroundRequestUrl.isValid() ? m_backgroundRequestUrl : m_backgroundApiUrl;
 
-    QNetworkRequest request(m_backgroundApiUrl);
+    QNetworkRequest request(targetUrl);
     request.setRawHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                        "AppleWebKit/537.36 (KHTML, like Gecko) "
                                        "Chrome/125.0.0.0 Safari/537.36");
-    request.setRawHeader("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8");
+    request.setRawHeader("Accept", "application/json,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8");
     request.setRawHeader("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
-    request.setRawHeader("Referer", m_backgroundApiUrl.toEncoded());
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
-                         QNetworkRequest::NoLessSafeRedirectPolicy);
+                         QNetworkRequest::ManualRedirectPolicy);
 #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
-    request.setTransferTimeout(15000);
+    request.setTransferTimeout(m_wallpaperNetwork.transferTimeoutMs);
 #endif
 
     QNetworkReply *reply = m_backgroundNetworkManager.get(request);
     m_backgroundReply = reply;
 #if QT_VERSION < QT_VERSION_CHECK(5, 15, 0)
-    QTimer::singleShot(15000, reply, [reply]() {
+    QTimer::singleShot(m_wallpaperNetwork.transferTimeoutMs, reply, [reply]() {
         if (reply->isRunning()) {
             reply->abort();
         }
     });
 #endif
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-        if (reply->error() != QNetworkReply::NoError) {
-            const QString errorMessage = reply->errorString();
-            reply->deleteLater();
-            retryOrFailBackground(errorMessage);
-            return;
-        }
-
-        const QByteArray imageData = reply->readAll();
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation, targetUrl]() {
         reply->deleteLater();
-        if (imageData.size() < 1024) {
-            retryOrFailBackground(tr("Background server returned an empty response"));
+        if (generation != m_backgroundGeneration) {
+            return;
+        }
+        m_backgroundReply.clear();
+
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (status >= 400) {
+            retryOrFailBackground("http", tr("Background server returned HTTP %1").arg(status),
+                                  status >= 500 || status == 408 || status == 429);
+            return;
+        }
+        const auto error = reply->error();
+        if (error != QNetworkReply::NoError) {
+            const bool timedOut = error == QNetworkReply::TimeoutError ||
+                                  error == QNetworkReply::OperationCanceledError;
+            const bool tlsFailed = error == QNetworkReply::SslHandshakeFailedError;
+            retryOrFailBackground("network",
+                                  timedOut ? tr("Background download timed out") :
+                                  tlsFailed ? tr("Unable to establish a secure connection to the background server") :
+                                              tr("Unable to connect to the background server"),
+                                  !tlsFailed);
             return;
         }
 
-        m_backgroundReply.clear();
-        decodeBackground(imageData, false);
+        if (status >= 300 && status < 400) {
+            const QUrl location = reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl();
+            const QUrl target = targetUrl.resolved(location);
+            if (location.isEmpty() || !allowsBackgroundHop(targetUrl, target) ||
+                ++m_backgroundRedirects > 5) {
+                failBackground("http", tr("Invalid background server redirect"));
+                return;
+            }
+            // Use a separate GET so the wallpaper proxy factory sees this target URL.
+            m_backgroundRequestUrl = target;
+            m_backgroundAttempt = 0;
+            startBackgroundRequest();
+            return;
+        }
+        if (status < 200 || status >= 300) {
+            failBackground("http", tr("Invalid background server response"));
+            return;
+        }
+
+        const QByteArray responseData = reply->readAll();
+        const bool expectsBingJson = targetUrl.path().endsWith("/HPImageArchive.aspx", Qt::CaseInsensitive);
+        const bool looksLikeJson = reply->rawHeader("Content-Type").contains("json") ||
+                                   responseData.trimmed().startsWith('{');
+        if (looksLikeJson || (!m_backgroundJsonRedirected && expectsBingJson)) {
+            const QUrl imageUrl = extractBingWallpaperImageUrl(responseData, targetUrl);
+            if (m_backgroundJsonRedirected || imageUrl.isEmpty()) {
+                failBackground("bing-json", tr("Unable to read Bing wallpaper metadata"));
+                return;
+            }
+            m_backgroundJsonRedirected = true;
+            m_backgroundRequestUrl = imageUrl;
+            m_backgroundAttempt = 0;
+            startBackgroundRequest();
+            return;
+        }
+        decodeBackground(responseData, false);
     });
 }
 
-void ImageUtils::retryOrFailBackground(const QString &errorMessage)
+void ImageUtils::retryOrFailBackground(const QString &stage, const QString &message, bool retry)
 {
-    qWarning() << "fetchAndSaveRandomBackground: attempt" << m_backgroundAttempt
-               << "failed:" << errorMessage;
-    if (m_backgroundAttempt < 3) {
+    if (retry && m_backgroundAttempt < 3) {
         const quint64 generation = m_backgroundGeneration;
         QTimer::singleShot(500 * m_backgroundAttempt, this, [this, generation]() {
             if (generation == m_backgroundGeneration)
@@ -450,8 +639,18 @@ void ImageUtils::retryOrFailBackground(const QString &errorMessage)
         return;
     }
 
-    m_backgroundFetchInProgress = false;
-    emit backgroundError(errorMessage);
+    failBackground(stage, message);
+}
+
+void ImageUtils::failBackground(const QString &stage, const QString &message)
+{
+    const int generation = m_requestGeneration;
+    const QString sourceKey = m_requestSourceKey;
+    cancelBackgroundFetch();
+    if (sourceKey.isEmpty())
+        emit backgroundError(message);
+    else
+        emit backgroundFailedForSource(stage, message, generation, sourceKey);
 }
 
 void ImageUtils::decodeBackground(const QByteArray &imageData, bool reviewed)
@@ -462,23 +661,27 @@ void ImageUtils::decodeBackground(const QByteArray &imageData, bool reviewed)
     {
         QString preview;
         QString original;
+        QString failureStage;
         QByteArray previewDigest;
         bool retained = false;
         ~Result()
         {
-            if (!retained) {
+            if (!retained && !preview.isEmpty())
                 QFile::remove(preview);
+            if (!retained && !original.isEmpty())
                 QFile::remove(original);
-            }
         }
     };
     const auto result = std::make_shared<Result>();
-    QThread *worker = QThread::create([result, imageData, reviewed] {
-        result->preview = decodeAndSaveBackground(imageData, reviewed);
+    const QString cacheDir = wallpaperCacheDirectory();
+    QThread *worker = QThread::create([result, imageData, reviewed, cacheDir] {
+        result->preview = decodeAndSaveBackground(imageData, reviewed, cacheDir, result->failureStage);
         if (reviewed && !result->preview.isEmpty()) {
             const QString extension = reviewedImageExtension(imageData);
-            if (extension.isEmpty())
+            if (extension.isEmpty()) {
+                result->failureStage = "decode";
                 return;
+            }
             const QString directory = QFileInfo(result->preview).absolutePath();
             QTemporaryFile original(directory + "/pipw-original-XXXXXX." + extension);
             if (original.open() && original.write(imageData) == imageData.size() &&
@@ -491,30 +694,21 @@ void ImageUtils::decodeBackground(const QByteArray &imageData, bool reviewed)
                     result->previewDigest = hash.result();
                 }
             }
+            if (result->original.isEmpty() || result->previewDigest.isEmpty())
+                result->failureStage = "cache-write";
         }
     });
     connect(
         worker, &QThread::finished, this, [this, generation, result, imageData, reviewed, phone] {
-            if (generation != m_backgroundGeneration) {
-                QFile::remove(result->preview);
-                QFile::remove(result->original);
+            if (generation != m_backgroundGeneration)
                 return;
-            }
-            if (result->preview.isEmpty() ||
-                (reviewed && (result->original.isEmpty() || result->previewDigest.isEmpty()))) {
-                QFile::remove(result->preview);
-                QFile::remove(result->original);
-                if (reviewed) {
-                    if (m_pipwDownloader)
-                        m_pipwDownloader->rejectDecodedImage();
-                    else {
-                        m_backgroundFetchInProgress = false;
-                        emit backgroundError(
-                            tr("Unable to load the background image. Please try another image."));
-                    }
-                } else {
-                    retryOrFailBackground(tr("Unable to decode background image"));
-                }
+            if (!result->failureStage.isEmpty()) {
+                if (result->failureStage == "cache-write")
+                    failBackground("cache-write", tr("Unable to write the background image cache"));
+                else if (reviewed && m_pipwDownloader)
+                    m_pipwDownloader->rejectDecodedImage();
+                else
+                    retryOrFailBackground("decode", tr("Unable to decode background image"), true);
                 return;
             }
             QString previewPath = result->preview;
@@ -528,12 +722,13 @@ void ImageUtils::decodeBackground(const QByteArray &imageData, bool reviewed)
                 previewPath = cache.filePath("pipw-preview-" + cacheKey + ".jpg");
                 originalPath = cache.filePath("pipw-original-" + cacheKey + "." +
                                               QFileInfo(result->original).suffix());
-                if (!PipwReviewIndex::bundled().accepts(originalDigest, phone) ||
-                    !publishCachedImage(result->original, originalPath) ||
+                if (!m_wallpaperNetwork.reviewIndex().accepts(originalDigest, phone)) {
+                    failBackground("review", tr("This background image is unavailable"));
+                    return;
+                }
+                if (!publishCachedImage(result->original, originalPath) ||
                     !publishCachedImage(result->preview, previewPath)) {
-                    m_backgroundFetchInProgress = false;
-                    emit backgroundError(
-                        tr("Unable to load the background image. Please try another image."));
+                    failBackground("cache-write", tr("Unable to write the background image cache"));
                     return;
                 }
                 // Shared content-addressed files survive refresh, page destruction,
@@ -545,40 +740,37 @@ void ImageUtils::decodeBackground(const QByteArray &imageData, bool reviewed)
                 m_reviewedBackgrounds.clear();
             }
             result->retained = !reviewed;
-            // Only application-owned cache files in the new directory are pruned.
-            // User exports in Pictures/vplus and the legacy cache are untouched.
-            QDir cache(QFileInfo(result->preview).absolutePath());
-            const auto previous = cache.entryInfoList({ "background_*.*" }, QDir::Files);
-            for (const auto &file : previous) {
-                if (file.absoluteFilePath() != result->preview &&
-                    file.absoluteFilePath() != result->original) {
-                    QFile::remove(file.absoluteFilePath());
-                }
-            }
-            m_backgroundFetchInProgress = false;
-            emit backgroundReady(previewPath);
+            // Both the legacy root and other loader instances may still reference older files.
+            const int requestGeneration = m_requestGeneration;
+            const QString sourceKey = m_requestSourceKey;
+            cancelBackgroundFetch();
+            if (sourceKey.isEmpty())
+                emit backgroundReady(previewPath);
+            else
+                emit backgroundReadyForSource(previewPath, requestGeneration, sourceKey);
         });
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
     worker->start();
 }
 
-QString ImageUtils::decodeAndSaveBackground(const QByteArray &imageData, bool reviewed)
+QString ImageUtils::decodeAndSaveBackground(const QByteArray &imageData, bool reviewed,
+                                            const QString &cacheDir, QString &failureStage)
 {
     QByteArray decodableData = imageData;
     QImage image;
     if (!image.loadFromData(decodableData)) {
         decodableData = convertToJpeg(decodableData);
         if (decodableData.isEmpty() || !image.loadFromData(decodableData)) {
+            failureStage = "decode";
             return QString();
         }
     }
 
-    const QString cacheDir =
-        QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/vplus-backgrounds";
     QDir().mkpath(cacheDir);
     QTemporaryFile output(cacheDir +
                           (reviewed ? "/pipw-preview-XXXXXX.jpg" : "/background_XXXXXX.jpg"));
     if (!output.open() || !image.save(&output, "JPEG", 90) || !output.flush()) {
+        failureStage = "cache-write";
         return QString();
     }
     output.setAutoRemove(false);

@@ -1,8 +1,8 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Layouts 1.3
-import QtQuick.Window 2.2
-import QtQuick.Controls.Material as MaterialStyle
+import QtQuick.Layouts
+import QtQuick.Window
 
 import ComputerManager 1.0
 import AutoUpdateChecker 1.0
@@ -13,33 +13,86 @@ import WindowPlacement 1.0
 import WindowsWindowChrome 1.0
 
 import "theme"
+import "uu"
 import "Brand.js" as Brand
 
 ApplicationWindow {
+    id: window
+
     property bool pollingActive: false
     property bool revealAfterFirstFrame: false
     property bool configurationChecksStarted: false
-    property bool initialBackgroundChoiceHandled: false
     property bool exiting: false
     property Component trayIconComponent: null
-    // Only idle desktop pages may use tray close. Stream/QuitSegue own
-    // the main window's visibility during session transitions.
-    readonly property bool trayCloseAllowed: runConfigChecks && SystemProperties.hasDesktopEnvironment &&
-                                             !window.exiting &&
-                                             (stackView.currentItem instanceof PcView ||
-                                              stackView.currentItem instanceof AppView ||
-                                              stackView.currentItem instanceof SettingsView)
-    readonly property bool trayIntegrationAvailable: trayState.available
-    readonly property var settingsItem: stackView.currentItem instanceof SettingsView
-                                         ? stackView.currentItem : null
+    property bool clearOnBack: false
+    property string backgroundImageUrl: ""
 
-    // 搜索快捷键属于主窗口级别，避免焦点落在设置控件或文本框时失效。
-    // Windows/Linux 使用 Ctrl+K，macOS 使用 Cmd+K，并且只在设置页注册。
+    // 根级直连桌面会话托管（与主页视图生命周期彻底解耦）
+    property var activeDirectSession: null
+    property string activeDirectHostUuid: ""
+    property var activeDirectRequestToken: undefined
+    property string activeDirectReconnectGeneration: ""
+    property string activeDirectError: ""
+    property bool pendingExitAfterStreamStop: false
+    property string pendingReconnectHostUuid: ""
+    property string pendingReconnectDisplayName: ""
+    property var pendingReconnectUseVdd: undefined
+    property string pendingReconnectGeneration: ""
+    property int reconnectRequestSerial: 0
+
+    readonly property var directLaunchController: typeof desktopLaunchController !== "undefined"
+                                                  ? desktopLaunchController : null
+    readonly property bool isNormalGuiMode: runConfigChecks
+    readonly property bool trayCloseAllowed: runConfigChecks && SystemProperties.hasDesktopEnvironment && !window.exiting
+    readonly property bool trayIntegrationAvailable: trayState.available
+    readonly property var settingsItem: isNormalGuiMode && mainWorkspace.isSettingsActive
+                                        ? mainWorkspace.settingsViewItem : null
+
+    // 屏幕键盘单例（供 HardTextField 统一访问）
+    readonly property alias gamepadOsk: gamepadKeyboard
+
+    // 首次默认尺寸 920×680 dp（保留 WindowPlacement 记忆与恢复逻辑）
+    title: SystemProperties.isDarwin ? "" : "Moonlight V+"
+    width: UuTheme.windowWidth
+    height: UuTheme.windowHeight
+    minimumWidth: 780
+    minimumHeight: 540
+    color: UuTheme.bgContent
+
+    flags: Qt.platform.os === "windows"
+           ? Qt.Window
+           : Qt.Window | Qt.ExpandedClientAreaHint | Qt.NoTitleBarBackgroundHint
+
+    readonly property real chromeInset: contentItem.y
+
+    // ==================== 全局快捷键 ====================
+
     Shortcut {
         id: settingsSearchShortcut
         sequence: Qt.platform.os === "osx" ? "Meta+K" : "Ctrl+K"
-        enabled: window.settingsItem !== null
-        onActivated: window.settingsItem.openSearch()
+        enabled: window.isNormalGuiMode && mainWorkspace.isSettingsActive
+        onActivated: mainWorkspace.openSearchInSettings()
+    }
+
+    Shortcut {
+        id: newPcShortcut
+        sequence: StandardKey.New
+        enabled: window.isNormalGuiMode
+        onActivated: addPcDialog.open()
+    }
+
+    Shortcut {
+        id: settingsShortcut
+        sequence: StandardKey.Preferences
+        enabled: window.isNormalGuiMode
+        onActivated: mainWorkspace.openSettings(-1)
+    }
+
+    Shortcut {
+        id: helpShortcut
+        sequence: StandardKey.HelpContents
+        enabled: SystemProperties.hasBrowser
+        onActivated: Qt.openUrlExternally("https://github.com/moonlight-stream/moonlight-docs/wiki/Setup-Guide")
     }
 
     Timer {
@@ -52,18 +105,6 @@ ApplicationWindow {
         }
     }
 
-    // Set by SettingsView to force the back operation to pop all
-    // pages except the initial view. This is required when doing
-    // a retranslate() because AppView breaks for some reason.
-    property bool clearOnBack: false
-
-    id: window
-    // macOS 原生标题栏会居中显示窗口标题，和工具栏面包屑里的字标叠成双标题；
-    // 清空原生标题，让工具栏做唯一的品牌位。Windows/Linux 无此问题。
-    title: SystemProperties.isDarwin ? "" : Qt.application.displayName
-    width: 1280
-    height: 640
-
     WindowPlacement {
         id: windowPlacement
         window: window
@@ -75,23 +116,8 @@ ApplicationWindow {
     WindowsWindowChrome {
         id: windowsWindowChrome
         window: window
-        titleBar: titleDragRegion
+        titleBar: uuTitleBar.dragRegion
     }
-
-    // Windows 保留标准顶层窗口状态和系统命令，只由 WindowsWindowChrome 移除
-    // 非客户区并绘制自定义标题栏。macOS 和 Linux 保留扩展客户区，由各自窗口
-    // 系统继续处理原生标题栏行为。
-    flags: Qt.platform.os === "windows"
-           ? Qt.Window
-           : Qt.Window | Qt.ExpandedClientAreaHint | Qt.NoTitleBarBackgroundHint
-
-    // 加了上面那两个 flag 之后窗口的可绘制区域顶到了最上沿，但 ApplicationWindow 仍然
-    // 把 contentItem 往下缩了一个安全区（实测 macOS 上 contentItem.y = 32，正好是系统
-    // 标题栏那条带子的高度）。结果是工具栏其实从 32pt 才开始，上面留着一条空带。
-    //
-    // 我们要的是「工具栏本身就是标题栏」，所以把顶层的几层都往上顶回去，一切仍然从
-    // 窗口真正的顶边开始量。全屏时 contentItem.y 会变回 0，这个绑定跟着走。
-    readonly property real chromeInset: contentItem.y
 
     onFrameSwapped: {
         if (revealAfterFirstFrame) {
@@ -101,21 +127,7 @@ ApplicationWindow {
         }
     }
 
-    // FluentWinUI3's ApplicationWindow is just "color: palette.window", and on macOS
-    // that palette follows the system appearance regardless of the color scheme we
-    // ask for. Pin it so pages we haven't given a background of their own (the
-    // connection spinner, the quit page) are never white-on-white.
-    color: Theme.ink
-
-    // This function runs prior to creation of the initial StackView item
     function doEarlyInit() {
-        // Override the background color to Material 2 colors for Qt 6.5+
-        // in order to improve contrast between GFE's placeholder box art
-        // and the background of the app grid.
-        if (SystemProperties.usesMaterial3Theme) {
-            MaterialStyle.Material.background = "#303030"
-        }
-
         SdlGamepadKeyNavigation.enable()
     }
 
@@ -133,61 +145,262 @@ ApplicationWindow {
             wow64Dialog.open()
         }
 
-        // Hardware acceleration and unmapped gamepads are checked asynchronously.
         SystemProperties.hasHardwareAccelerationChanged.connect(hasHardwareAccelerationChanged)
         SystemProperties.unmappedGamepadsChanged.connect(hasUnmappedGamepadsChanged)
         SystemProperties.startAsyncLoad()
     }
 
-    function commitInitialBackgroundSource(source) {
-        if (initialBackgroundChoiceHandled) {
+    function refreshComputerPolling() {
+        if (pollingActive) {
+            ComputerManager.stopPollingAsync()
+            ComputerManager.startPolling()
+        } else {
+            ComputerManager.startPolling()
+            pollingActive = true
+        }
+    }
+
+    function goBack() {
+        if (!isNormalGuiMode) {
+            if (clearOnBack) {
+                stackView.pop(null)
+                clearOnBack = false
+            } else {
+                stackView.pop()
+            }
+            return
+        }
+        if (mainWorkspace.activeSection !== "device") {
+            mainWorkspace.activeSection = "device"
+        }
+    }
+
+    // ==================== 根级直连桌面会话生命周期 ====================
+
+    function startDirectDesktopSession(hostUuid, requestToken, sessionObj, appName, isResume) {
+        SystemProperties.waitForAsyncLoad()
+        if (!sessionObj || !directLaunchController ||
+                !directLaunchController.canStartPreparedSession(hostUuid, requestToken)) {
+            return
+        }
+        ++reconnectRequestSerial
+        activeDirectSession = sessionObj
+        activeDirectHostUuid = hostUuid
+        activeDirectRequestToken = requestToken
+        activeDirectReconnectGeneration = directLaunchController.automaticReconnectGeneration(hostUuid)
+        activeDirectError = ""
+        sessionObj.keepMainWindowVisible = true
+
+        sessionObj.stageStarting.connect(onDirectStageStarting)
+        sessionObj.stageFailed.connect(onDirectStageFailed)
+        sessionObj.connectionStarted.connect(onDirectConnectionStarted)
+        sessionObj.displayLaunchError.connect(onDirectDisplayLaunchError)
+        sessionObj.quitStarting.connect(onDirectQuitStarting)
+        sessionObj.sessionFinished.connect(onDirectSessionFinished)
+        sessionObj.readyForDeletion.connect(onDirectSessionReadyForDeletion)
+        sessionObj.reconnectRequested.connect(onDirectReconnectRequested)
+
+        SdlGamepadKeyNavigation.disable()
+
+        if (!sessionObj.initialize(window)) {
+            onDirectSessionFinished(0)
+            onDirectSessionReadyForDeletion()
             return
         }
 
-        initialBackgroundChoiceHandled = true
-        StreamingPreferences.backgroundSource = source
-        StreamingPreferences.save()
+        startDirectSessionTimer.interval = 0
+        var warnings = sessionObj.launchWarnings
+        if (warnings && warnings.length > 0) {
+            const joined = warnings.join("\n")
+            console.warn(joined)
+            ToolTip.show(joined, 3000)
+            startDirectSessionTimer.interval = 200
+        }
+        startDirectSessionTimer.start()
     }
 
+    function onDirectStageStarting(stage) {
+        mainWorkspace.streamStageText = "正在启动 " + stage + "..."
+    }
+
+    function onDirectStageFailed(stage, errorCode, failingPorts) {
+        var msg = "启动 " + stage + " 失败（错误码 " + errorCode + "）"
+        if (failingPorts) {
+            msg += "\n\n请检查防火墙或端口转发规则：" + failingPorts
+        }
+        activeDirectError = msg
+    }
+
+    function onDirectConnectionStarted() {
+        mainWorkspace.streamStageText = ""
+    }
+
+    function onDirectDisplayLaunchError(text) {
+        activeDirectError = text
+        console.error(text)
+    }
+
+    function onDirectQuitStarting() {
+        mainWorkspace.streamStageText = "正在退出远程应用..."
+    }
+
+    function onDirectSessionFinished(portTestResult) {
+        if (portTestResult !== 0 && portTestResult !== -1 && activeDirectError !== "") {
+            activeDirectError += "\n\n" + Brand.text(qsTr("This PC's Internet connection is blocking Moonlight. Streaming over the Internet may not work while connected to this network."))
+        }
+
+        SdlGamepadKeyNavigation.enable()
+        mainWorkspace.streamStageText = ""
+
+        if (pendingExitAfterStreamStop) {
+            pendingExitAfterStreamStop = false
+            Qt.callLater(window.exitApplication)
+            return
+        }
+
+        if (!window.visible) {
+            window.visible = true
+        }
+
+        if (activeDirectError !== "") {
+            streamSegueErrorDialog.quitAfter = false
+            streamSegueErrorDialog.text = activeDirectError
+            activeDirectError = ""
+            streamSegueErrorDialog.open()
+        }
+    }
+
+    function onDirectReconnectRequested(hostUuid, displayName, useVdd) {
+        if (hostUuid !== activeDirectHostUuid || !directLaunchController ||
+                !directLaunchController.canReconnectAutomatically(hostUuid, activeDirectReconnectGeneration)) {
+            return
+        }
+        ++reconnectRequestSerial
+        pendingReconnectHostUuid = hostUuid
+        pendingReconnectDisplayName = displayName || ""
+        pendingReconnectUseVdd = useVdd
+        pendingReconnectGeneration = activeDirectReconnectGeneration
+    }
+
+    function clearPendingReconnect() {
+        pendingReconnectHostUuid = ""
+        pendingReconnectDisplayName = ""
+        pendingReconnectUseVdd = undefined
+        pendingReconnectGeneration = ""
+    }
+
+    Connections {
+        target: window.directLaunchController
+        function onPowerIntentPublished(hostUuid) {
+            if (window.pendingReconnectHostUuid === hostUuid) {
+                ++window.reconnectRequestSerial
+                window.clearPendingReconnect()
+            }
+        }
+    }
+
+    function onDirectSessionReadyForDeletion() {
+        startDirectSessionTimer.stop()
+        if (activeDirectSession) {
+            try {
+                activeDirectSession.stageStarting.disconnect(onDirectStageStarting)
+                activeDirectSession.stageFailed.disconnect(onDirectStageFailed)
+                activeDirectSession.connectionStarted.disconnect(onDirectConnectionStarted)
+                activeDirectSession.displayLaunchError.disconnect(onDirectDisplayLaunchError)
+                activeDirectSession.quitStarting.disconnect(onDirectQuitStarting)
+                activeDirectSession.sessionFinished.disconnect(onDirectSessionFinished)
+                activeDirectSession.readyForDeletion.disconnect(onDirectSessionReadyForDeletion)
+                activeDirectSession.reconnectRequested.disconnect(onDirectReconnectRequested)
+            } catch (e) {
+                // Ignore if already disconnected
+            }
+        }
+        activeDirectSession = null
+        activeDirectHostUuid = ""
+        activeDirectRequestToken = undefined
+        activeDirectReconnectGeneration = ""
+        gc()
+
+        if (pendingReconnectHostUuid !== "" && directLaunchController) {
+            const uuid = pendingReconnectHostUuid
+            const disp = pendingReconnectDisplayName
+            const vdd = pendingReconnectUseVdd
+            const generation = pendingReconnectGeneration
+            const serial = reconnectRequestSerial
+            const controller = directLaunchController
+            const requestToken = controller.requestToken
+            clearPendingReconnect()
+            Qt.callLater(function() {
+                if (controller && controller === window.directLaunchController &&
+                        serial === window.reconnectRequestSerial &&
+                        requestToken === controller.requestToken &&
+                        controller.canReconnectAutomatically(uuid, generation)) {
+                    controller.launchAutomaticReconnect(uuid, generation, disp, vdd)
+                }
+            })
+        }
+    }
+
+    Timer {
+        id: startDirectSessionTimer
+        repeat: false
+        onTriggered: {
+            gc()
+            if (window.activeDirectSession && window.directLaunchController &&
+                    window.directLaunchController.canStartPreparedSession(window.activeDirectHostUuid,
+                                                                         window.activeDirectRequestToken)) {
+                window.activeDirectSession.start()
+            }
+        }
+    }
+
+    // ==================== 窗口与托盘生命周期 ====================
+
     Component.onCompleted: {
-        // Always fit the initial window to the current screen. When the preference
-        // is enabled, restore the last normal window geometry before showing it.
+        // 自定义便携构建不主动调用官方 AutoUpdateChecker.start()
+        if (!AutoUpdateChecker.customPortableUpdatesDisabled && StreamingPreferences.autoUpdateCheck) {
+            AutoUpdateChecker.start()
+        }
+
         windowsWindowChrome.activate()
         var startMaximized = windowPlacement.restore(
                     StreamingPreferences.uiDisplayMode === StreamingPreferences.UI_MAXIMIZED)
 
-        // Show the window according to the user's preferences
         if (SystemProperties.hasDesktopEnvironment) {
             if (StreamingPreferences.uiDisplayMode === StreamingPreferences.UI_FULLSCREEN) {
                 window.showFullScreen()
-            }
-            else if (startMaximized) {
+            } else if (startMaximized) {
                 if (Qt.platform.os === "windows") {
                     window.opacity = 0
                     window.revealAfterFirstFrame = true
                     revealFallbackTimer.start()
                 }
                 window.showMaximized()
-            }
-            else {
+            } else {
                 window.show()
             }
         } else {
             window.showFullScreen()
         }
 
-        // Let a fresh install choose its background before any other startup
-        // warning is opened. Existing installs and CLI launches skip this step.
-        if (runConfigChecks && !StreamingPreferences.backgroundSetupCompleted) {
-            Qt.callLater(function() { backgroundSourceDialog.open() })
-        }
-        else {
+        if (isNormalGuiMode) {
+            doEarlyInit()
             startConfigurationChecks()
+            if (!StreamingPreferences.backgroundSetupCompleted) {
+                StreamingPreferences.backgroundSetupCompleted = true
+                StreamingPreferences.save()
+            }
         }
     }
 
     function exitApplication() {
+        if (activeDirectSession && directLaunchController) {
+            pendingExitAfterStreamStop = true
+            directLaunchController.disconnectActiveSession()
+            return
+        }
         exiting = true
+        StreamingPreferences.save()
         windowPlacement.flush()
         trayState.releaseTray()
         Qt.quit()
@@ -199,10 +412,10 @@ ApplicationWindow {
         }
 
         windowPlacement.flush()
-        // Query again immediately before registering the tray and hiding the window.
         trayState.rememberFocus(previousFocus, window.Overlay.overlay)
         if (!trayState.beginMinimize()) {
-            trayState.restoreFocus(window.activeFocusItem, window.Overlay.overlay, stackView)
+            trayState.restoreFocus(window.activeFocusItem, window.Overlay.overlay,
+                                   isNormalGuiMode ? mainWorkspace : stackView)
             return
         }
         window.hide()
@@ -216,7 +429,8 @@ ApplicationWindow {
         trayState.restoreWindow(window)
         window.raise()
         window.requestActivate()
-        trayState.restoreFocus(window.activeFocusItem, window.Overlay.overlay, stackView)
+        trayState.restoreFocus(window.activeFocusItem, window.Overlay.overlay,
+                               isNormalGuiMode ? mainWorkspace : stackView)
     }
 
     function chooseCloseAction(action, remember, previousFocus) {
@@ -226,19 +440,22 @@ ApplicationWindow {
         }
         if (action === StreamingPreferences.CA_MINIMIZE_TO_TRAY) {
             Qt.callLater(window.minimizeToTray, previousFocus)
-        }
-        else if (action === StreamingPreferences.CA_EXIT) {
+        } else if (action === StreamingPreferences.CA_EXIT) {
             Qt.callLater(window.exitApplication)
         }
     }
 
     onClosing: function(close) {
-        // Application-level quit requests must not be turned into tray close.
-        // CLI, streaming transitions and desktops without a tray retain the
-        // original close behavior.
-        if (SystemProperties.isApplicationQuitRequested() || !trayCloseAllowed || portableUpdateDialog.visible ||
+        if (SystemProperties.isApplicationQuitRequested() || !trayCloseAllowed ||
                 StreamingPreferences.closeAction === StreamingPreferences.CA_EXIT ||
                 !trayState.refreshAvailability()) {
+            if (activeDirectSession && directLaunchController && !exiting) {
+                close.accepted = false
+                pendingExitAfterStreamStop = true
+                directLaunchController.disconnectActiveSession()
+                return
+            }
+            StreamingPreferences.save()
             windowPlacement.flush()
             return
         }
@@ -246,28 +463,18 @@ ApplicationWindow {
         close.accepted = false
         if (StreamingPreferences.closeAction === StreamingPreferences.CA_MINIMIZE_TO_TRAY) {
             Qt.callLater(window.minimizeToTray, window.activeFocusItem)
-        }
-        else if (!closeActionDialog.visible) {
+        } else if (!closeActionDialog.visible) {
             closeActionDialog.openWithFocus(window.activeFocusItem)
-        }
-    }
-
-    onSettingsItemChanged: {
-        if (settingsItem) {
-            trayState.refreshAvailability()
         }
     }
 
     TrayCloseState {
         id: trayState
         enabled: window.trayCloseAllowed
-        // Track all visibility changes, including StreamSegue.sessionFinished().
         windowVisible: window.visible
         windowVisibility: window.visibility
         queryBackend: function() { return SystemProperties.systemTrayBackend() }
         createTrayIcon: function(parent) {
-            // Steam Link and other embedded builds may not ship Qt.labs.platform.
-            // Load the optional module only after desktop tray availability is checked.
             if (!window.trayIconComponent) {
                 window.trayIconComponent = Qt.createComponent(Qt.resolvedUrl("TrayIcon.qml"))
             }
@@ -294,7 +501,8 @@ ApplicationWindow {
             Qt.callLater(function() {
                 if (window.trayCloseAllowed && !closeActionDialog.visible) {
                     trayState.rememberFocus(previousFocus, window.Overlay.overlay)
-                    trayState.restoreFocus(window.activeFocusItem, window.Overlay.overlay, stackView)
+                    trayState.restoreFocus(window.activeFocusItem, window.Overlay.overlay,
+                                           window.isNormalGuiMode ? mainWorkspace : stackView)
                 }
             })
         }
@@ -304,8 +512,7 @@ ApplicationWindow {
         if (!SystemProperties.hasHardwareAcceleration && StreamingPreferences.videoDecoderSelection !== StreamingPreferences.VDS_FORCE_SOFTWARE) {
             if (SystemProperties.isRunningXWayland) {
                 xWaylandDialog.open()
-            }
-            else {
+            } else {
                 noHwDecoderDialog.open()
             }
         }
@@ -318,654 +525,271 @@ ApplicationWindow {
         }
     }
 
-    // It would be better to use TextMetrics here, but it always lays out
-    // the text slightly more compactly than real Text does in ToolTip,
-    // causing unexpected line breaks to be inserted
-    Text {
-        id: tooltipTextLayoutHelper
-        visible: false
-        font: ToolTip.toolTip.font
-        text: ToolTip.toolTip.text
-    }
-
-    function goBack() {
-        if (clearOnBack) {
-            // Pop all items except the first one
-            stackView.pop(null)
-            clearOnBack = false
-        }
-        else {
-            stackView.pop()
-        }
-    }
-
-    // 全局壁纸。PcView 负责抓取、缓存和刷新，抓到之后写回这里，
-    // 这样连接进度页、退出页、设置页共用同一张背景，而不是各自一片纯色。
-    property string backgroundImageUrl: ""
-
-    // PcView / AppView / SettingsView 各自已经按自己的配方铺了一层壁纸（半透明 + 压暗），
-    // 它们背后再垫一张全尺寸原图的话两层会错位叠在一起。所以这层只服务于自己不画背景的页面
-    // ——连接进度页、退出页。
-    readonly property bool showGlobalBackground:
-        !(stackView.currentItem && stackView.currentItem.usesOwnBackground === true)
-
-    // 屏幕键盘单例,HardTextField 组件统一从这里取(见 theme/HardTextField.qml)
-    readonly property alias gamepadOsk: gamepadKeyboard
-
-    Image {
-        anchors.fill: parent
-        anchors.topMargin: -window.chromeInset
-        source: window.backgroundImageUrl
-        visible: source != "" && window.showGlobalBackground
-        fillMode: Image.PreserveAspectCrop
-        asynchronous: true
-        cache: true
-        z: -3
-    }
-
-    // 压暗壁纸，保证上层内容的可读性；强度和各个自绘背景页使用同一设置。
-    Rectangle {
-        anchors.fill: parent
-        anchors.topMargin: -window.chromeInset
-        color: Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b,
-                       StreamingPreferences.backgroundOverlayOpacity / 100.0)
-        visible: window.showGlobalBackground
-        z: -2
-    }
-
-    StackView {
-        id: stackView
-        anchors.fill: parent
-        // 各页自己按 72 让出工具栏的高度，那个 72 是从窗口顶边算的
-        anchors.topMargin: -window.chromeInset
-        focus: true
-
-        // 切页动效：neo-brutalism 要更短更机械，所以不缩放（缩放读起来是「软」的），
-        // 改成 12px 横向位移 + 淡入，150ms OutQuad。
-        pushEnter: Transition {
-            ParallelAnimation {
-                NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.durNormal; easing.type: Theme.easing }
-                NumberAnimation { property: "x"; from: 12; to: 0; duration: Theme.durNormal; easing.type: Theme.easing }
-            }
-        }
-        pushExit: Transition {
-            ParallelAnimation {
-                NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Theme.durFast; easing.type: Easing.InQuad }
-                NumberAnimation { property: "x"; from: 0; to: -12; duration: Theme.durFast; easing.type: Easing.InQuad }
-            }
-        }
-        popEnter: Transition {
-            ParallelAnimation {
-                NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.durNormal; easing.type: Theme.easing }
-                NumberAnimation { property: "x"; from: -12; to: 0; duration: Theme.durNormal; easing.type: Theme.easing }
-            }
-        }
-        popExit: Transition {
-            ParallelAnimation {
-                NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Theme.durFast; easing.type: Easing.InQuad }
-                NumberAnimation { property: "x"; from: 0; to: 12; duration: Theme.durFast; easing.type: Easing.InQuad }
-            }
-        }
-
-        // This configures the maximum width of the singleton attached QML ToolTip. If left unconstrained,
-        // it will never insert a line break and just extend on forever.
-        ToolTip.toolTip.contentWidth: Math.min(tooltipTextLayoutHelper.width, 400)
-        ToolTip.toolTip.margins: 8
-
-        ToolTip.toolTip.onVisibleChanged: {
-            if (ToolTip.toolTip.visible) ToolTip.toolTip.y = toolBar.height - 5
-        }
-
-        Component.onCompleted: {
-            // Perform our early initialization before constructing
-            // the initial view and pushing it to the StackView
-            doEarlyInit()
-            push(initialView)
-        }
-
-        onCurrentItemChanged: {
-            // Ensure focus travels to the next view when going back
-            if (currentItem) {
-                currentItem.forceActiveFocus()
-            }
-        }
-
-        Keys.onEscapePressed: {
-            if (depth > 1) {
-                goBack()
-            }
-            else {
-                quitConfirmationDialog.open()
-            }
-        }
-
-        Keys.onBackPressed: {
-            if (depth > 1) {
-                goBack()
-            }
-            else {
-                quitConfirmationDialog.open()
-            }
-        }
-
-        Keys.onMenuPressed: {
-            settingsButton.clicked()
-        }
-
-        // This is a keypress we've reserved for letting the
-        // SdlGamepadKeyNavigation object tell us to show settings
-        // when Menu is consumed by a focused control.
-        Keys.onHangupPressed: {
-            settingsButton.clicked()
-        }
-    }
-
-    // This timer keeps us polling for 5 minutes of inactivity
-    // to allow the user to work with Moonlight on a second display
-    // while dealing with configuration issues. This will ensure
-    // machines come online even if the input focus isn't on Moonlight.
+    // 轮询与手柄焦点联动
     Timer {
         id: inactivityTimer
         interval: 5 * 60000
         onTriggered: {
-            if (!active && pollingActive) {
+            if (!window.active && window.pollingActive) {
                 ComputerManager.stopPollingAsync()
-                pollingActive = false
+                window.pollingActive = false
             }
         }
     }
 
     onVisibleChanged: {
-        // When we become invisible while streaming is going on,
-        // stop polling immediately.
         if (!visible) {
             inactivityTimer.stop()
-
             if (pollingActive) {
                 ComputerManager.stopPollingAsync()
                 pollingActive = false
             }
-        }
-        else if (active) {
-            // When we become visible and active again, start polling
+        } else if (active) {
             inactivityTimer.stop()
-
-            // Restart polling if it was stopped
             if (!pollingActive) {
                 ComputerManager.startPolling()
                 pollingActive = true
             }
         }
-
-        // Poll for gamepad input only when the window is in focus
-        SdlGamepadKeyNavigation.notifyWindowFocus(visible && active)
+        SdlGamepadKeyNavigation.notifyWindowFocus(visible && active && !activeDirectSession)
     }
 
     onActiveChanged: {
         if (active) {
-            if (settingsItem) {
+            if (isNormalGuiMode && mainWorkspace.isSettingsActive) {
                 trayState.refreshAvailability()
             }
-            // Stop the inactivity timer
             inactivityTimer.stop()
-
-            // Restart polling if it was stopped
             if (!pollingActive) {
                 ComputerManager.startPolling()
                 pollingActive = true
             }
-        }
-        else {
-            // Start the inactivity timer to stop polling
-            // if focus does not return within a few minutes.
+        } else {
             inactivityTimer.restart()
         }
-
-        // Poll for gamepad input only when the window is in focus
-        SdlGamepadKeyNavigation.notifyWindowFocus(visible && active)
+        SdlGamepadKeyNavigation.notifyWindowFocus(visible && active && !activeDirectSession)
     }
 
-    function navigateTo(url, objectType)
-    {
-        var existingItem = stackView.find(function(item, index) {
-            return item instanceof objectType
-        })
+    // ==================== 48 dp 自定义标题栏（保留 toolBar 代理兼容 CLI Segue） ====================
 
-        if (existingItem !== null) {
-            // Pop to the existing item
-            stackView.pop(existingItem)
-        }
-        else {
-            // Create a new item
-            stackView.push(url)
-        }
-    }
-
-    // 添加工具栏作为浮动元素
-    ToolBar {
+    Item {
         id: toolBar
-
-        // 各个 segue 页面用 shown 而不是直接写 visible：直接 visible=false 的话
-        // 工具栏会「啪」地消失，而 visible 变假之后就不再渲染，opacity 动画也没机会跑。
         property bool shown: true
-        opacity: shown ? 1 : 0
-        visible: opacity > 0
-
-        Behavior on opacity {
-            NumberAnimation { duration: 220; easing.type: Easing.InOutQuad }
-        }
-
-        height: 56
         anchors.top: parent.top
         anchors.topMargin: -window.chromeInset
         anchors.left: parent.left
         anchors.right: parent.right
-        z: 1
+        height: shown ? UuTheme.titleBarHeight : 0
+        visible: shown
+        z: 10
 
-        // Qt 6.9 起 Control 会把安全区当成 padding 自动加上去（实测这里 topPadding
-        // 被设成了 32），于是这条 bar 里能用的高度只剩 24，字标和按钮被挤到下半部分，
-        // 和红绿灯对不齐。这层 padding 的用意是「别把内容放到刘海/标题栏底下」，而我们
-        // 恰恰是故意把工具栏当标题栏用的 —— 红绿灯的位置由下面 windowButtonInsetLeft
-        // 自己让，所以这里四边都归零。
-        topPadding: 0
-        bottomPadding: 0
-        leftPadding: 0
-        rightPadding: 0
-
-        // 给系统窗口按钮让位。Qt 的 SafeArea 只报了标题栏那条带子的高度
-        // （实测 macOS 上 top=32、left=0），没有给出按钮的水平占位，只能自己留。
-        //
-        // macOS：红绿灯被 macwindowchrome.mm 挪到了 x=20 起（整组 60pt 宽，到 80 结束），
-        // 这里再留一格间距 —— 20 + 60 + 20 = 100，减掉 RowLayout 自带的 spaceLg(16)
-        // 就是 84。改动那边的 kButtonLeftMargin 时这个数要跟着改。
-        //
-        // Windows：右边是三颗 44px 的自绘窗口按钮。
-        //
-        // 全屏时两边都不留：macOS 全屏会把红绿灯藏起来（要鼠标移到顶边才浮出来），
-        // 这时候还留着那段让位就是一段莫名其妙的空档 —— 界面全屏是个偏好项，
-        // 真有人这么用。
-        readonly property bool windowChromeVisible: window.visibility !== Window.FullScreen
-        readonly property int customWindowControlsWidth: 132
-        readonly property int windowButtonInsetLeft:
-            (SystemProperties.isDarwin && windowChromeVisible) ? 84 : 0
-        readonly property int windowButtonInsetRight:
-            (Qt.platform.os === "windows" && windowChromeVisible)
-                ? customWindowControlsWidth : 0
-
-        // 以前这是一条「浮」在壁纸上的透明工具栏（topMargin: 5 + transparent 背景）。
-        // 新风格里它是一条真正的 bar：贴住窗口顶边、底部一条 1px 分隔线，页面内容从
-        // 线下面开始。底色留一半透明度让壁纸透上来 —— 全不透明的话这条 bar 会像一块
-        // 贴在窗口上的黑板，和下面的壁纸完全割裂。不加模糊（这套风格里没有毛玻璃）。
-        background: Rectangle {
-            color: Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b, 0.55)
-
-            Rectangle {
-                anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-                height: 1
-                color: Theme.line
-            }
-        }
-
-        RowLayout {
-            spacing: Theme.spaceSm
-            anchors.leftMargin: Theme.spaceLg + toolBar.windowButtonInsetLeft
-            anchors.rightMargin: Theme.spaceLg + toolBar.windowButtonInsetRight
+        UuTitleBar {
+            id: uuTitleBar
             anchors.fill: parent
+            brandTitle: "Moonlight V+"
+            brandIconSource: "qrc:/res/moonlight.svg"
+            tintBrandIcon: false
+            splitBackground: window.isNormalGuiMode
+            showMenuButton: window.isNormalGuiMode
+            showMinimizeButton: Qt.platform.os === "windows" && window.visibility !== Window.FullScreen
+            showCloseButton: Qt.platform.os === "windows" && window.visibility !== Window.FullScreen
+            handleQmlDrag: Qt.platform.os !== "windows" && !SystemProperties.isDarwin
 
-            NavigableToolButton {
-                // Only make the button visible if the user has navigated somewhere.
-                visible: stackView.depth > 1
-
-                iconSource: "qrc:/res/fluent/tb-back.svg"
-
-                onClicked: goBack()
-
-                Keys.onDownPressed: {
-                    stackView.currentItem.forceActiveFocus(Qt.TabFocusReason)
+            onMenuClicked: {
+                if (titleOverflowMenu.opened) {
+                    titleOverflowMenu.close()
+                } else {
+                    const pos = window.contentItem.mapFromItem(uuTitleBar.menuButtonItem, 0, uuTitleBar.menuButtonItem.height + 6)
+                    titleOverflowMenu.x = Math.max(8, Math.min(pos.x - titleOverflowMenu.width + uuTitleBar.menuButtonItem.width, window.width - titleOverflowMenu.width - 8))
+                    titleOverflowMenu.y = pos.y
+                    titleOverflowMenu.open()
                 }
             }
-
-            // 标题区域占满工具栏中所有非按钮空间。Windows 读取这块区域做原生
-            // 非客户区命中；Linux 继续使用下面的 MouseArea；macOS 由 AppKit 接管。
-            Item {
-                id: titleDragRegion
-                Layout.fillHeight: true
-                Layout.fillWidth: true
-
-                RowLayout {
-                    anchors.fill: parent
-                    spacing: Theme.spaceSm
-
-                    Text {
-                        id: wordmark
-                        visible: toolBar.width > 700
-                        text: "MOONLIGHT V+ FOR PC"
-                        color: Theme.text
-                        font.family: Theme.fontSans
-                        font.pointSize: Theme.fontCardTitle
-                        font.weight: Font.ExtraBold
-                        font.letterSpacing: Theme.tracking(Theme.fontCardTitle, 0.1)
-                        verticalAlignment: Text.AlignVCenter
-                        Layout.fillHeight: true
-                    }
-
-                    Text {
-                        visible: wordmark.visible
-                        text: "/"
-                        color: Theme.textFaint
-                        font.family: Theme.fontMono
-                        font.pointSize: Theme.fontCardTitle
-                        verticalAlignment: Text.AlignVCenter
-                        Layout.fillHeight: true
-                        Layout.leftMargin: Theme.spaceXs
-                        Layout.rightMargin: Theme.spaceXs
-                    }
-
-                    Text {
-                        id: titleRowLabel
-                        text: stackView.currentItem ? stackView.currentItem.objectName : ""
-                        color: Theme.accent
-                        font.family: Theme.fontSans
-                        font.pointSize: Theme.fontRowTitle
-                        font.weight: Font.Bold
-                        font.capitalization: Font.AllUppercase
-                        font.letterSpacing: Theme.tracking(Theme.fontRowTitle, 0.14)
-                        elide: Text.ElideRight
-                        verticalAlignment: Text.AlignVCenter
-                        Layout.fillHeight: true
-                        Layout.fillWidth: true
-                    }
-                }
-
-                MouseArea {
-                    anchors.fill: parent
-                    acceptedButtons: Qt.LeftButton
-                    enabled: Qt.platform.os !== "windows" && !SystemProperties.isDarwin
-
-                    property point pressPosition
-                    property bool systemMoveStarted: false
-
-                    onPressed: function(mouse) {
-                        pressPosition = Qt.point(mouse.x, mouse.y)
-                        systemMoveStarted = false
-                    }
-                    onPositionChanged: function(mouse) {
-                        if (!pressed || systemMoveStarted) {
-                            return
-                        }
-
-                        var deltaX = Math.abs(mouse.x - pressPosition.x)
-                        var deltaY = Math.abs(mouse.y - pressPosition.y)
-                        if (Math.max(deltaX, deltaY) >= Qt.styleHints.startDragDistance) {
-                            systemMoveStarted = true
-                            window.startSystemMove()
-                        }
-                    }
-                    onDoubleClicked: {
-                        if (window.visibility === Window.Maximized) {
-                            window.showNormal()
-                        }
-                        else {
-                            window.showMaximized()
-                        }
-                    }
-                }
-
-            }
-
-            Text {
-                id: versionLabel
-                visible: stackView.currentItem instanceof SettingsView
-                text: qsTr("Version %1").arg(SystemProperties.versionString)
-                color: Theme.textDim
-                font.family: Theme.fontMono
-                font.pointSize: Theme.fontCaption
-                horizontalAlignment: Qt.AlignRight
-                verticalAlignment: Text.AlignVCenter
-                Layout.fillHeight: true
-                Layout.rightMargin: Theme.spaceSm
-            }
-
-            NavigableToolButton {
-                id: qqButton
-                visible: SystemProperties.hasBrowser &&
-                         stackView.currentItem instanceof SettingsView
-
-                iconSource: "qrc:/res/qq-2.svg"
-
-                ToolTip.delay: 1000
-                ToolTip.timeout: 3000
-                ToolTip.visible: hovered
-                // 源串必须是英文：这个仓库的源语言是 en_GB，中文源串会变成 28 个
-                // 语言包里的 msgid，而且全都 unfinished —— 英语用户看到的就是那四个
-                // 中文字。梗放到 zh_CN 的译文里，两边都能要。
-                ToolTip.text: qsTr("Join our QQ group")
-
-                // TODO need to make sure browser is brought to foreground.
-                onClicked: Qt.openUrlExternally("https://qm.qq.com/cgi-bin/qm/qr?k=wI7aTvDQdd900n1L_wjjJw3qNP0yOgUa&jump_from=webapi&authKey=CDBn7sGy7HpCKYTcFmoEdNuG/zmkrBWUC/W5A/oZZycKzXwuO/XFCA97IpJRktj3");
-
-                Keys.onDownPressed: {
-                    stackView.currentItem.forceActiveFocus(Qt.TabFocusReason)
-                }
-            }
-
-            NavigableToolButton {
-                id: addPcButton
-                visible: stackView.currentItem instanceof PcView
-
-                iconSource:  "qrc:/res/fluent/tb-add-pc.svg"
-
-                ToolTip.delay: 1000
-                ToolTip.timeout: 3000
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Add PC manually") + (newPcShortcut.nativeText ? (" ("+newPcShortcut.nativeText+")") : "")
-
-                Shortcut {
-                    id: newPcShortcut
-                    sequence: StandardKey.New
-                    onActivated: addPcButton.clicked()
-                }
-
-                onClicked: {
-                    addPcDialog.open()
-                }
-
-                Keys.onDownPressed: {
-                    stackView.currentItem.forceActiveFocus(Qt.TabFocusReason)
-                }
-            }
-
-            NavigableToolButton {
-                property string browserUrl: ""
-
-                id: updateButton
-
-                iconSource: "qrc:/res/fluent/tb-update.svg"
-
-                ToolTip.delay: 1000
-                ToolTip.timeout: 3000
-                ToolTip.visible: hovered || visible
-
-                // Invisible until we get a callback notifying us that
-                // an update is available
-                visible: false
-
-                onClicked: {
-                    if (AutoUpdateChecker.supportsInAppUpdate()) {
-                        portableUpdateDialog.text = qsTr("Preparing update...")
-                        portableUpdateDialog.open()
-                        AutoUpdateChecker.installUpdate(browserUrl)
-                    }
-                    else if (SystemProperties.hasBrowser) {
-                        Qt.openUrlExternally(browserUrl);
-                    }
-                }
-
-                function updateAvailable(version, url)
-                {
-                    ToolTip.text = Brand.text(qsTr("Update available for Moonlight: Version %1")).arg(version)
-                    updateButton.browserUrl = url
-                    updateButton.visible = true
-                }
-
-                function portableUpdateStatusChanged(message)
-                {
-                    portableUpdateDialog.text = message
-                    if (!portableUpdateDialog.visible) {
-                        portableUpdateDialog.open()
-                    }
-                }
-
-                function portableUpdateFailed(message)
-                {
-                    portableUpdateDialog.close()
-                    portableUpdateErrorDialog.text = message
-                    portableUpdateErrorDialog.open()
-                }
-
-                Component.onCompleted: {
-                    AutoUpdateChecker.onUpdateAvailable.connect(updateAvailable)
-                    AutoUpdateChecker.onPortableUpdateStatusChanged.connect(portableUpdateStatusChanged)
-                    AutoUpdateChecker.onPortableUpdateFailed.connect(portableUpdateFailed)
-                    if (StreamingPreferences.autoUpdateCheck) {
-                        AutoUpdateChecker.start()
-                    }
-                }
-
-                Keys.onDownPressed: {
-                    stackView.currentItem.forceActiveFocus(Qt.TabFocusReason)
-                }
-            }
-
-            NavigableToolButton {
-                id: helpButton
-                visible: SystemProperties.hasBrowser
-
-                iconSource: "qrc:/res/fluent/tb-help.svg"
-
-                ToolTip.delay: 1000
-                ToolTip.timeout: 3000
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Help") + (helpShortcut.nativeText ? (" ("+helpShortcut.nativeText+")") : "")
-
-                Shortcut {
-                    id: helpShortcut
-                    sequence: StandardKey.HelpContents
-                    onActivated: helpButton.clicked()
-                }
-
-                // TODO need to make sure browser is brought to foreground.
-                onClicked: Qt.openUrlExternally("https://github.com/moonlight-stream/moonlight-docs/wiki/Setup-Guide");
-
-                Keys.onDownPressed: {
-                    stackView.currentItem.forceActiveFocus(Qt.TabFocusReason)
-                }
-            }
-
-            NavigableToolButton {
-                id: ipSettingsButton
-                visible: stackView.currentItem instanceof AppView &&
-                         stackView.currentItem.hasMultipleAddresses
-
-                iconSource: "qrc:/res/fluent/tb-network.svg"
-
-                ToolTip.delay: 1000
-                ToolTip.timeout: 3000
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Connection IP")
-
-                onClicked: {
-                    if (stackView.currentItem.openIpDialog) {
-                        stackView.currentItem.openIpDialog()
-                    }
-                }
-
-                Keys.onDownPressed: {
-                    stackView.currentItem.forceActiveFocus(Qt.TabFocusReason)
-                }
-            }
-
-            NavigableToolButton {
-                id: displaySettingsButton
-                visible: stackView.currentItem instanceof AppView
-
-                iconSource: "qrc:/res/fluent/tb-display.svg"
-
-                ToolTip.delay: 1000
-                ToolTip.timeout: 3000
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Display Settings")
-
-                onClicked: {
-                    if (stackView.currentItem.openDisplayDialog) {
-                        stackView.currentItem.openDisplayDialog()
-                    }
-                }
-
-                Keys.onDownPressed: {
-                    stackView.currentItem.forceActiveFocus(Qt.TabFocusReason)
-                }
-            }
-
-            NavigableToolButton {
-                id: settingsButton
-
-                visible: !(stackView.currentItem instanceof SettingsView)
-
-                iconSource:  "qrc:/res/fluent/tb-settings.svg"
-
-                onClicked: navigateTo("qrc:/gui/SettingsView.qml", SettingsView)
-
-                Keys.onDownPressed: {
-                    stackView.currentItem.forceActiveFocus(Qt.TabFocusReason)
-                }
-
-                Shortcut {
-                    id: settingsShortcut
-                    sequence: StandardKey.Preferences
-                    // 设置页隐藏入口时同步停用快捷键，避免重复压入 SettingsView。
-                    enabled: settingsButton.visible
-                    onActivated: settingsButton.clicked()
-                }
-
-                ToolTip.delay: 1000
-                ToolTip.timeout: 3000
-                ToolTip.visible: hovered
-                ToolTip.text: qsTr("Settings") + (settingsShortcut.nativeText ? (" ("+settingsShortcut.nativeText+")") : "")
-            }
+            onMinimizeClicked: windowsWindowChrome.minimize()
+            onCloseClicked: windowsWindowChrome.close()
+            onTitleDoubleClicked: windowsWindowChrome.toggleMaximized()
+            onSystemMoveRequested: window.startSystemMove()
         }
 
-        Row {
-            id: windowControls
-            visible: Qt.platform.os === "windows" && toolBar.windowChromeVisible
-            anchors.top: parent.top
+        // 顶部标题栏下方极细分割线（仅右侧内容区）
+        Rectangle {
+            anchors.left: parent.left
+            anchors.leftMargin: window.isNormalGuiMode ? UuTheme.sidebarWidth : 0
             anchors.right: parent.right
-            height: parent.height
-            z: 2
+            anchors.bottom: parent.bottom
+            height: 1
+            color: UuTheme.borderDivider
+            opacity: 0.65
+        }
+    }
 
-            WindowControlButton {
-                controlType: "minimize"
-                accessibleName: qsTr("Minimize")
-                highlightColor: Theme.acid
-                onClicked: windowsWindowChrome.minimize()
-            }
+    // 标题栏精简菜单弹层（≡）
+    Popup {
+        id: titleOverflowMenu
+        width: 184
+        padding: 6
+        modal: false
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
-            WindowControlButton {
-                controlType: windowsWindowChrome.maximized ? "restore" : "maximize"
-                accessibleName: windowsWindowChrome.maximized
-                                ? qsTr("Restore") : qsTr("Maximize")
-                highlightColor: Theme.accent
-                onClicked: windowsWindowChrome.toggleMaximized()
-            }
+        background: Rectangle {
+            color: UuTheme.bgCard
+            radius: UuTheme.radiusMd
+            border.width: 1
+            border.color: UuTheme.borderCard
+        }
 
-            WindowControlButton {
-                controlType: "close"
-                accessibleName: qsTr("Close")
-                highlightColor: Theme.danger
-                onClicked: windowsWindowChrome.close()
+        contentItem: Column {
+            id: overflowCol
+            width: titleOverflowMenu.availableWidth
+            spacing: 2
+
+            readonly property var entries: [
+                { key: "add", label: "手动添加主机", icon: "add-host", danger: false },
+                { key: "all", label: "全部设备", icon: "all-devices", danger: false },
+                { key: "settings", label: "设置", icon: "settings", danger: false },
+                { key: "help", label: "使用指南", icon: "info", danger: false },
+                { key: "quit", label: "退出程序", icon: "exit-remote", danger: true }
+            ]
+
+            Repeater {
+                model: overflowCol.entries
+
+                Rectangle {
+                    id: overflowRow
+                    required property var modelData
+                    width: overflowCol.width
+                    height: 36
+                    radius: UuTheme.radiusSm
+                    color: {
+                        if (modelData.danger) {
+                            if (ovMouse.pressed) return UuTheme.dangerPressedBg
+                            if (ovMouse.containsMouse) return UuTheme.dangerHoverBg
+                            return "transparent"
+                        }
+                        if (ovMouse.pressed) return UuTheme.surfacePressed
+                        if (ovMouse.containsMouse) return UuTheme.surfaceHover
+                        return "transparent"
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        spacing: UuTheme.spaceSm
+
+                        UuIcon {
+                            Layout.preferredWidth: UuTheme.iconSizeSm
+                            Layout.preferredHeight: UuTheme.iconSizeSm
+                            source: UuTheme.iconUrl(overflowRow.modelData.icon)
+                            iconSize: UuTheme.iconSizeSm
+                            color: overflowRow.modelData.danger ? UuTheme.textDanger : UuTheme.textPrimary
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: overflowRow.modelData.label
+                            color: overflowRow.modelData.danger ? UuTheme.textDanger : UuTheme.textPrimary
+                            font.family: UuTheme.fontFamilySans
+                            font.pixelSize: UuTheme.fontSizeBody
+                        }
+                    }
+
+                    MouseArea {
+                        id: ovMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            var k = overflowRow.modelData.key
+                            titleOverflowMenu.close()
+                            if (k === "add") {
+                                addPcDialog.open()
+                            } else if (k === "all") {
+                                mainWorkspace.openAllDevices()
+                            } else if (k === "settings") {
+                                mainWorkspace.openSettings(-1)
+                            } else if (k === "help") {
+                                if (SystemProperties.hasBrowser) {
+                                    Qt.openUrlExternally("https://github.com/moonlight-stream/moonlight-docs/wiki/Setup-Guide")
+                                }
+                            } else if (k === "quit") {
+                                window.exitApplication()
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+
+    // ==================== 正常 GUI 主工作区（920×680，240 侧栏 + 右侧内容） ====================
+
+    UuMainWorkspace {
+        id: mainWorkspace
+        visible: window.isNormalGuiMode
+        anchors.top: toolBar.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        focus: window.isNormalGuiMode
+        launchController: window.directLaunchController
+        pollingActive: window.pollingActive
+        trayIntegrationAvailable: window.trayIntegrationAvailable
+
+        onAddHostRequested: addPcDialog.open()
+        onRequestRefreshPolling: window.refreshComputerPolling()
+        onLaunchSessionReady: function(hostUuid, requestToken, sessionObj, appName, isResume) {
+            window.startDirectDesktopSession(hostUuid, requestToken, sessionObj, appName, isResume)
+        }
+        onSettingsActivatedChanged: function(active) {
+            if (active) {
+                trayState.refreshAvailability()
+            }
+        }
+
+        Keys.onEscapePressed: {
+            if (activeSection !== "device") {
+                activeSection = "device"
+            } else {
+                quitConfirmationDialog.open()
+            }
+        }
+        Keys.onBackPressed: {
+            if (activeSection !== "device") {
+                activeSection = "device"
+            } else {
+                quitConfirmationDialog.open()
+            }
+        }
+        Keys.onMenuPressed: mainWorkspace.openSettings(-1)
+        Keys.onHangupPressed: mainWorkspace.openSettings(-1)
+    }
+
+    // ==================== CLI 模式专用 StackView（保持 CliStartStream/CliQuit/CliPair 100% 兼容） ====================
+
+    StackView {
+        id: stackView
+        visible: !window.isNormalGuiMode
+        anchors.fill: parent
+        anchors.topMargin: -window.chromeInset
+        focus: !window.isNormalGuiMode
+
+        Component.onCompleted: {
+            if (!window.isNormalGuiMode) {
+                doEarlyInit()
+                push(initialView)
+            }
+        }
+
+        onCurrentItemChanged: {
+            if (visible && currentItem) {
+                currentItem.forceActiveFocus()
+            }
+        }
+    }
+
+    // ==================== 公共对话框（保留全部原有诊断与安全弹窗） ====================
 
     ErrorMessageDialog {
         id: noHwDecoderDialog
@@ -973,39 +797,6 @@ ApplicationWindow {
                               "Your streaming performance may be severely degraded in this configuration."))
         helpText: qsTr("Click the Help button for more information on solving this problem.")
         helpUrl: "https://github.com/moonlight-stream/moonlight-docs/wiki/Fixing-Hardware-Decoding-Problems"
-    }
-
-    NavigableMessageDialog {
-        id: portableUpdateDialog
-        standardButtons: Dialog.NoButton
-        closePolicy: Popup.CloseOnEscape
-        showSpinner: true
-        text: qsTr("Preparing update...")
-    }
-
-    BackgroundSourceDialog {
-        id: backgroundSourceDialog
-
-        onSourceChosen: function(source) {
-            window.commitInitialBackgroundSource(source)
-        }
-
-        Connections {
-            target: backgroundSourceDialog
-            function onClosed() {
-                // Escape and window-manager close mean “decide later”: keep the
-                // photography default, mark the picker handled, then continue startup.
-                if (!window.initialBackgroundChoiceHandled) {
-                    window.commitInitialBackgroundSource(StreamingPreferences.BGS_PHOTOGRAPHY)
-                }
-                window.startConfigurationChecks()
-            }
-        }
-    }
-
-    ErrorMessageDialog {
-        id: portableUpdateErrorDialog
-        text: ""
     }
 
     ErrorMessageDialog {
@@ -1021,47 +812,33 @@ ApplicationWindow {
         standardButtons: Dialog.Ok | Dialog.Cancel
         text: Brand.text(qsTr("This version of Moonlight isn't optimized for your PC. Please download the '%1' version of Moonlight for the best streaming performance.")).arg(SystemProperties.friendlyNativeArchName)
         onAccepted: {
-            Qt.openUrlExternally("https://github.com/moonlight-stream/moonlight-qt/releases");
+            Qt.openUrlExternally("https://github.com/moonlight-stream/moonlight-qt/releases")
         }
     }
 
     ErrorMessageDialog {
         id: unmappedGamepadDialog
-        property string unmappedGamepads : ""
+        property string unmappedGamepads: ""
         text: Brand.text(qsTr("Moonlight detected gamepads without a mapping:")) + "\n" + unmappedGamepads
         helpTextSeparator: "\n\n"
         helpText: qsTr("Click the Help button for information on how to map your gamepads.")
         helpUrl: "https://github.com/moonlight-stream/moonlight-docs/wiki/Gamepad-Mapping"
     }
 
-    // This dialog appears when quitting via keyboard or gamepad button
     NavigableMessageDialog {
         id: quitConfirmationDialog
         standardButtons: Dialog.Yes | Dialog.No
         text: qsTr("Are you sure you want to quit?")
-        // For keyboard/gamepad navigation
         onAccepted: window.exitApplication()
     }
 
-    // HACK: This belongs in StreamSegue but keeping a dialog around after the parent
-    // dies can trigger bugs in Qt 5.12 that cause the app to crash. For now, we will
-    // host this dialog in a QML component that is never destroyed.
-    //
-    // To repro: Start a stream, cut the network connection to trigger the "Connection
-    // terminated" dialog, wait until the app grid times out back to the PC grid, then
-    // try to dismiss the dialog.
     ErrorMessageDialog {
         id: streamSegueErrorDialog
-
         property bool quitAfter: false
-
         onClosed: {
             if (quitAfter) {
                 window.exitApplication()
             }
-
-            // StreamSegue assumes its dialog will be re-created each time we
-            // start streaming, so fake it by wiping out the text each time.
             text = ""
         }
     }
@@ -1070,120 +847,67 @@ ApplicationWindow {
         id: gamepadKeyboard
     }
 
-    NavigableDialog {
+    UuDialog {
         id: addPcDialog
-        property string label: qsTr("Enter the IP address of your host PC:")
-
-        standardButtons: Dialog.Ok | Dialog.Cancel
+        title: "手动添加主机"
+        primaryText: "添加"
+        secondaryText: "取消"
+        primaryEnabled: addPcInput.text.trim() !== ""
 
         onOpened: {
-            // Force keyboard focus on the textbox so keyboard navigation works
-            editText.forceActiveFocus()
-            // 手柄插拔状态以对话框打开那一刻为准
-            oskHint.visible = SdlGamepadKeyNavigation.gamepadUiNavigationEnabled() &&
-                              SdlGamepadKeyNavigation.getConnectedGamepads() > 0
+            addPcInput.text = ""
+            addPcInput.forceActiveFocus()
         }
 
-        onClosed: {
-            editText.clear()
-        }
-
-        onAccepted: {
-            if (editText.text) {
-                ComputerManager.addNewHostManually(editText.text.trim())
+        onPrimaryClicked: {
+            var hostText = addPcInput.text.trim()
+            if (hostText !== "") {
+                ComputerManager.addNewHostManually(hostText)
             }
+            addPcDialog.close()
         }
 
-        ColumnLayout {
-            spacing: Theme.spaceSm
+        Text {
+            Layout.fillWidth: true
+            text: "请输入目标主机的局域网 IP、外网 IP 或域名："
+            color: UuTheme.textPrimary
+            font.family: UuTheme.fontFamilySans
+            font.pixelSize: UuTheme.fontSizeBody
+            wrapMode: Text.WordWrap
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 36
+            radius: UuTheme.radiusSm
+            color: UuTheme.bgCard
+            border.width: addPcInput.activeFocus ? 1.5 : 1
+            border.color: addPcInput.activeFocus ? UuTheme.accentPrimary : UuTheme.borderControl
+
+            TextInput {
+                id: addPcInput
+                anchors.fill: parent
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                verticalAlignment: TextInput.AlignVCenter
+                color: UuTheme.textPrimary
+                font.family: UuTheme.fontFamilyMono
+                font.pixelSize: UuTheme.fontSizeBody
+                selectByMouse: true
+                clip: true
+                Keys.onReturnPressed: addPcDialog.primaryClicked()
+                Keys.onEnterPressed: addPcDialog.primaryClicked()
+            }
 
             Text {
-                text: addPcDialog.label
-                color: Theme.text
-                font.family: Theme.fontSans
-                font.pointSize: Theme.fontRowTitle
-                font.weight: Font.DemiBold
-                Layout.fillWidth: true
-            }
-
-            HardTextField {
-                id: editText
-                placeholderText: "192.168.1.100"
-                Layout.fillWidth: true
-                Layout.minimumWidth: 260
-                focus: true
-
-                Keys.onReturnPressed: {
-                    addPcDialog.accept()
-                }
-
-                Keys.onEnterPressed: {
-                    addPcDialog.accept()
-                }
-            }
-
-            Text {
-                id: oskHint
-                visible: false
-                text: qsTr("No keyboard? Press %1 to open the on-screen keyboard.").arg(SdlGamepadKeyNavigation.faceButtonGlyph(2))
-                color: Theme.textFaint
-                font.family: Theme.fontMono
-                font.pointSize: Theme.fontBody
-                Layout.fillWidth: true
-            }
-
-            // 云主机推广。放在这里是因为「我没有可以串流的主机」正好是打开这个框的
-            // 人最可能卡住的地方 —— 手动填 IP 填不出一台主机来。
-            //
-            // 基地云目前只面向简体中文用户；自动语言模式下跟随系统语言。
-            // 没有浏览器可用时也整块隐藏（和 QQ 按钮同一个判断），否则按钮点了没反应。
-            Item {
-                Layout.fillWidth: true
-                Layout.topMargin: Theme.spaceSm
-                implicitHeight: promoColumn.implicitHeight
-                visible: SystemProperties.hasBrowser &&
-                         (StreamingPreferences.language === StreamingPreferences.LANG_ZH_CN ||
-                          (StreamingPreferences.language === StreamingPreferences.LANG_AUTO &&
-                           Qt.locale().name === "zh_CN"))
-
-                Column {
-                    id: promoColumn
-
-                    anchors { left: parent.left; right: parent.right }
-                    spacing: Theme.spaceSm
-
-                    Rectangle {
-                        width: parent.width
-                        height: 1
-                        color: Theme.line
-                    }
-
-                    MicroLabel {
-                        width: parent.width
-                        text: qsTr("No host PC of your own?")
-                        // 这句比一般微标签长，允许折行（MicroLabel 默认单行省略）
-                        elide: Text.ElideNone
-                        wrapMode: Text.Wrap
-                    }
-
-                    Text {
-                        width: parent.width
-                        //: Procriva Cloud is a product name and must not be translated.
-                        text: qsTr("Procriva Cloud rents out cloud hosts that are ready to stream.")
-                        color: Theme.text
-                        font.family: Theme.fontSans
-                        font.pointSize: Theme.fontBody
-                        wrapMode: Text.Wrap
-                    }
-
-                    HardButton {
-                        text: qsTr("Learn more")
-                        // 焦点默认停在输入框上，别让这颗按钮抢走
-                        focusPolicy: Qt.TabFocus
-
-                        onClicked: Qt.openUrlExternally("https://client.cloud.procriva.com/")
-                    }
-                }
+                anchors.fill: parent
+                anchors.leftMargin: 10
+                verticalAlignment: Text.AlignVCenter
+                visible: addPcInput.text === ""
+                text: "例如 192.168.1.100"
+                color: UuTheme.textMuted
+                font.family: UuTheme.fontFamilyMono
+                font.pixelSize: UuTheme.fontSizeCaption
             }
         }
     }

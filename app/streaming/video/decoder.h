@@ -50,10 +50,12 @@ typedef struct _DECODER_PARAMETERS {
     bool enableVideoEnhancement;
     bool ignoreAspectRatio;
     bool testOnly;
+    int topViewportInsetPx;
 } DECODER_PARAMETERS, *PDECODER_PARAMETERS;
 
 #define WINDOW_STATE_CHANGE_SIZE 0x01
 #define WINDOW_STATE_CHANGE_DISPLAY 0x02
+#define WINDOW_STATE_CHANGE_INSET 0x04
 
 typedef struct _WINDOW_STATE_CHANGE_INFO {
     SDL_Window* window;
@@ -65,6 +67,9 @@ typedef struct _WINDOW_STATE_CHANGE_INFO {
 
     // Populated if WINDOW_STATE_CHANGE_DISPLAY is set
     int displayIndex;
+
+    // Populated if WINDOW_STATE_CHANGE_INSET is set
+    int topViewportInsetPx;
 } WINDOW_STATE_CHANGE_INFO, *PWINDOW_STATE_CHANGE_INFO;
 
 class IVideoDecoder {

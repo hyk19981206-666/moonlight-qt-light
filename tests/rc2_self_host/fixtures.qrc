@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/rc2">
+        <file alias="server.pem">../clipboard_payload_routing/fixtures/server.pem</file>
+        <file alias="UuMainWorkspace.qml">../../app/gui/uu/UuMainWorkspace.qml</file>
+    </qresource>
+</RCC>

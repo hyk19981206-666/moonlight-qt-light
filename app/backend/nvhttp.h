@@ -16,6 +16,8 @@
 #include <QVariant>
 
 #include <optional>
+#include <atomic>
+#include <memory>
 
 class NvComputer;
 
@@ -126,6 +128,8 @@ public:
     int
     getCurrentGame(QString serverInfo);
 
+    static bool isServerBusy(const QString& serverInfo);
+
     QString
     getServerInfo(NvLogLevel logLevel, bool fastFail = false);
 
@@ -177,6 +181,8 @@ public:
     void setHttpsPort(uint16_t port);
     void setTrueUid(bool useTrueUid);
     void setHostUuid(QString uuid);
+    void setCancelFlag(std::shared_ptr<std::atomic_bool> cancelFlag) { m_CancelFlag = std::move(cancelFlag); }
+    QString getPairedServerInfo(NvLogLevel logLevel, int timeoutMs);
 
     NvAddress address();
 
@@ -201,7 +207,7 @@ public:
              HostPhysicalDisplayMode physicalDisplayMode = HostPhysicalDisplayMode::FollowHost);
 
     QVector<NvApp>
-    getAppList();
+    getAppList(bool requireComplete = false);
 
     QVariantList
     getDisplays();
@@ -216,7 +222,7 @@ public:
     QUrl m_BaseUrlHttp;
     QUrl m_BaseUrlHttps;
 private:
-    QString getPairedServerInfo(NvLogLevel logLevel, int timeoutMs);
+    std::shared_ptr<std::atomic_bool> m_CancelFlag;
 
     void
     handleSslErrors(QNetworkReply* reply, const QList<QSslError>& errors);

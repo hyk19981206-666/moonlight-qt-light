@@ -1,6 +1,7 @@
 #include "windowswindowchrome.h"
 
 #include <QCoreApplication>
+#include <QPlatformSurfaceEvent>
 #include <QScreen>
 #include <QTimer>
 #include <QtMath>
@@ -10,6 +11,7 @@
 #ifdef Q_OS_WIN32
 #include <windows.h>
 #include <windowsx.h>
+#include <dwmapi.h>
 
 namespace {
 const char* visibilityName(QWindow::Visibility visibility)
@@ -118,16 +120,22 @@ void WindowsWindowChrome::setWindow(QWindow* window)
     }
 
     if (m_Window) {
+        m_Window->removeEventFilter(this);
         disconnect(m_Window, nullptr, this, nullptr);
     }
 
     m_Window = window;
     m_WindowId = 0;
     m_Maximized = false;
+    m_Fullscreen = false;
     m_StateUpdatePending = false;
     if (m_Window) {
+        m_Window->installEventFilter(this);
         connect(m_Window, &QWindow::visibilityChanged,
                 this, &WindowsWindowChrome::scheduleNativeStateUpdate);
+        connect(m_Window, &QWindow::windowStateChanged,
+                this, &WindowsWindowChrome::scheduleNativeStateUpdate);
+        scheduleNativeStateUpdate();
     }
     emit windowChanged();
 }
@@ -163,11 +171,11 @@ void WindowsWindowChrome::activate()
         return;
     }
 
-    m_WindowId = m_Window->winId();
     if (!m_Installed && QCoreApplication::instance()) {
         QCoreApplication::instance()->installNativeEventFilter(this);
         m_Installed = true;
     }
+    m_WindowId = m_Window->winId();
 
     const HWND nativeWindow = reinterpret_cast<HWND>(m_WindowId);
     const LONG_PTR style = GetWindowLongPtrW(nativeWindow, GWL_STYLE);
@@ -194,7 +202,35 @@ void WindowsWindowChrome::activate()
     }
 
     m_Maximized = IsZoomed(nativeWindow);
+    m_Fullscreen = m_Window->visibility() == QWindow::FullScreen;
+    applyCornerPreference(m_WindowId, m_Fullscreen);
 #endif
+}
+
+#ifdef Q_OS_WIN32
+void WindowsWindowChrome::applyCornerPreference(WId windowId, bool fullscreen)
+{
+    if (!windowId) {
+        return;
+    }
+    const HWND hwnd = reinterpret_cast<HWND>(windowId);
+    const DWM_WINDOW_CORNER_PREFERENCE preference = fullscreen || IsZoomed(hwnd)
+        ? DWMWCP_DONOTROUND : DWMWCP_ROUND;
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &preference, sizeof(preference));
+}
+#endif
+
+bool WindowsWindowChrome::eventFilter(QObject* object, QEvent* event)
+{
+    if (object == m_Window && event->type() == QEvent::PlatformSurface) {
+        const auto* surfaceEvent = static_cast<QPlatformSurfaceEvent*>(event);
+        if (surfaceEvent->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
+            m_WindowId = 0;
+        } else if (m_Installed) {
+            scheduleNativeStateUpdate();
+        }
+    }
+    return QObject::eventFilter(object, event);
 }
 
 void WindowsWindowChrome::minimize()
@@ -323,7 +359,19 @@ void WindowsWindowChrome::scheduleNativeStateUpdate()
     m_StateUpdatePending = true;
     QMetaObject::invokeMethod(this, [this]() {
         m_StateUpdatePending = false;
+#ifdef Q_OS_WIN32
+        if (m_Installed && m_Window && m_Window->handle() && m_WindowId != m_Window->winId()) {
+            activate();
+        }
+#endif
         const bool maximized = isMaximized();
+#ifdef Q_OS_WIN32
+        const bool fullscreen = m_Window && m_Window->visibility() == QWindow::FullScreen;
+        if (fullscreen != m_Fullscreen || maximized != m_Maximized) {
+            m_Fullscreen = fullscreen;
+            applyCornerPreference(m_WindowId, fullscreen);
+        }
+#endif
         if (m_Maximized != maximized) {
             m_Maximized = maximized;
             emit maximizedChanged();

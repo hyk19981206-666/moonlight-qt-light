@@ -27,6 +27,10 @@
 class WindowsTouchpadInput;
 #endif
 
+namespace StreamOverlayInput {
+struct CaptureSnapshot;
+}
+
 struct GamepadState {
     SDL_GameController* controller;
     SDL_JoystickID jsId;
@@ -146,6 +150,15 @@ public:
     ~SdlInputHandler();
 
     void setWindow(SDL_Window* window, bool videoStretched);
+    void setViewportTopInset(int topInsetPx);
+    int viewportTopInset() const { return m_ViewportTopInsetPx; }
+
+    void releaseRemoteMouseButtons(uint32_t sdlButtonMask);
+    bool isSpecialKeyComboEvent(const SDL_KeyboardEvent* event) const;
+    bool isUngrabInputComboEvent(const SDL_KeyboardEvent* event) const;
+    bool isPointerRegionLocked() const { return m_PointerRegionLockActive; }
+    StreamingPreferences::CaptureSysKeysMode getCaptureSystemKeysMode() const { return m_CaptureSystemKeysMode; }
+    bool isLocalCursorVisibleWhenCaptured() const { return getCapturedCursorVisibilityState() == SDL_ENABLE; }
 
 #ifdef HAS_QT_SDL_WAYLAND_BRIDGE
     void setWaylandWindowCoordinateMetrics(WaylandWindowMetrics::CoordinateMetrics metrics);
@@ -224,11 +237,13 @@ public:
 
     void notifyMouseLeave();
 
-    void notifyFocusLost();
+    // Policy callers own key/capture release and may request contact cleanup only.
+    void notifyFocusLost(bool releaseCaptureAndKeys = true);
 
     void notifyFocusGained();
 
     bool isCaptureActive();
+    StreamOverlayInput::CaptureSnapshot captureSnapshot() const;
 
     bool isSystemKeyCaptureActive();
 
@@ -439,7 +454,7 @@ private:
     static
     Uint32 remoteCursorHideTimerCallback(Uint32 interval, void* param);
 
-    SDL_Window* m_Window;
+    SDL_Window* m_Window = nullptr;
 #ifdef HAS_QT_SDL_WAYLAND_BRIDGE
     std::optional<WaylandWindowMetrics::CoordinateMetrics> m_WaylandCoordinateMetrics;
 #endif
@@ -475,6 +490,7 @@ private:
     StreamingPreferences::MouseMode m_MouseMode;
     StreamingPreferences::MouseMode m_LastAbsoluteMouseMode;
     bool m_VideoStretched = false;
+    int m_ViewportTopInsetPx = 0;
     bool m_HostCursorHintShown = false;
     bool m_CursorFallbackHintShown = false;
     bool m_OverlayShortcutHintShown = false;

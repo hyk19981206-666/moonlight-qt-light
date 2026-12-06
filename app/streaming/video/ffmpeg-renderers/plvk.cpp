@@ -1,4 +1,5 @@
 #include "plvk.h"
+#include "streaming/video/streamviewportgeometry.h"
 #ifdef HAVE_PYROWAVE
 #include "../pyrowavesurfaces.h"
 #endif
@@ -514,6 +515,7 @@ bool PlVkRenderer::initialize(PDECODER_PARAMETERS params)
 
     // Ignores aspect ratio to fill the entire screen
     m_IgnoreAspectRatio = params->ignoreAspectRatio;
+    m_TopViewportInsetPx.store(qMax(0, params->topViewportInsetPx), std::memory_order_relaxed);
 
     if (params->enableVsync) {
         // FIFO mode improves frame pacing compared with Mailbox, especially for
@@ -1111,27 +1113,22 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
     }
     SDL_AtomicUnlock(&m_OverlayLock);
 
-    SDL_Rect src;
-    src.x = mappedFrame.crop.x0;
-    src.y = mappedFrame.crop.y0;
-    src.w = mappedFrame.crop.x1 - mappedFrame.crop.x0;
-    src.h = mappedFrame.crop.y1 - mappedFrame.crop.y0;
+    const int srcW = static_cast<int>(mappedFrame.crop.x1 - mappedFrame.crop.x0);
+    const int srcH = static_cast<int>(mappedFrame.crop.y1 - mappedFrame.crop.y0);
+    const int baseX = static_cast<int>(targetFrame.crop.x0);
+    const int baseY = static_cast<int>(targetFrame.crop.y0);
+    const int dstW = static_cast<int>(targetFrame.crop.x1 - targetFrame.crop.x0);
+    const int dstH = static_cast<int>(targetFrame.crop.y1 - targetFrame.crop.y0);
 
-    SDL_Rect dst;
-    dst.x = targetFrame.crop.x0;
-    dst.y = targetFrame.crop.y0;
-    dst.w = targetFrame.crop.x1 - targetFrame.crop.x0;
-    dst.h = targetFrame.crop.y1 - targetFrame.crop.y0;
+    const auto layout = StreamViewportGeometry::computeWithExplicitTopInset(
+        dstW, dstH, srcW, srcH,
+        m_TopViewportInsetPx.load(std::memory_order_relaxed),
+        m_IgnoreAspectRatio);
 
-    // Scale the video to the surface size while preserving the aspect ratio
-    if (!m_IgnoreAspectRatio) {
-        StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
-    }
-
-    targetFrame.crop.x0 = dst.x;
-    targetFrame.crop.y0 = dst.y;
-    targetFrame.crop.x1 = dst.x + dst.w;
-    targetFrame.crop.y1 = dst.y + dst.h;
+    targetFrame.crop.x0 = baseX + layout.videoRect.x();
+    targetFrame.crop.y0 = baseY + layout.videoRect.y();
+    targetFrame.crop.x1 = baseX + layout.videoRect.x() + layout.videoRect.width();
+    targetFrame.crop.y1 = baseY + layout.videoRect.y() + layout.videoRect.height();
 
 #ifndef PLVK_USE_EARLY_RENDER_TO_WAIT
     // For PLVK_USE_EARLY_RENDER_TO_WAIT, we already timed our early render in waitToRender()
@@ -1371,7 +1368,12 @@ void PlVkRenderer::notifyOverlayUpdated(Overlay::OverlayType type)
 
 bool PlVkRenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info)
 {
-    // We can transparently handle size and display changes
+    if (info->stateChangeFlags & WINDOW_STATE_CHANGE_INSET) {
+        m_TopViewportInsetPx.store(qMax(0, info->topViewportInsetPx), std::memory_order_relaxed);
+        info->stateChangeFlags &= ~WINDOW_STATE_CHANGE_INSET;
+    }
+
+    // We can transparently handle size, display, and top-inset changes
     return !(info->stateChangeFlags & ~(WINDOW_STATE_CHANGE_SIZE | WINDOW_STATE_CHANGE_DISPLAY));
 }
 

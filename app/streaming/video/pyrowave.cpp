@@ -316,6 +316,25 @@ void PyrowaveVideoDecoder::updatePerformanceOverlay(uint64_t nowUs)
     const uint32_t hostTime =
         stats.totalHostProcessingLatency - m_LastOverlayStats.totalHostProcessingLatency;
 
+    if (Session::get() != nullptr && Session::get()->isCompactNetworkOverlayEnabled() &&
+        elapsedSeconds > 0.0) {
+        StreamNetworkMetrics::DecoderMetricsSample sample;
+        sample.hasFps = rendered > 0 || received > 0;
+        sample.renderedFps = (rendered > 0 ? rendered : received) / elapsedSeconds;
+        sample.hasDecodeTime = decoded > 0;
+        if (sample.hasDecodeTime) {
+            sample.decodeTimeMs = static_cast<double>(decodeTime) / static_cast<double>(decoded) / 1000.0;
+        }
+        sample.hasFrameLoss = total > 0;
+        if (sample.hasFrameLoss) {
+            sample.frameLossPercent = static_cast<double>(lost) * 100.0 / static_cast<double>(total);
+        }
+        sample.width = m_Width;
+        sample.height = m_Height;
+        sample.publishedAtUs = nowUs;
+        Session::get()->publishDecoderNetworkMetrics(sample);
+    }
+
     if (Session::get() != nullptr &&
         Session::get()->getOverlayManager().isOverlayEnabled(Overlay::OverlayDebug)) {
         uint32_t rtt = 0, variance = 0;

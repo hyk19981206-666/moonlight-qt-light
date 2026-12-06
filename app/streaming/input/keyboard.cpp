@@ -296,6 +296,30 @@ void SdlInputHandler::requestHostCursorToggle()
                                 result == KeyboardState::ShortcutResult::Queued ? 2000 : 4000);
 }
 
+bool SdlInputHandler::isSpecialKeyComboEvent(const SDL_KeyboardEvent* event) const
+{
+    if (event == nullptr || event->repeat || event->state != SDL_PRESSED) {
+        return false;
+    }
+    if (!((event->keysym.mod & KMOD_CTRL) &&
+          (event->keysym.mod & KMOD_ALT) &&
+          (event->keysym.mod & KMOD_SHIFT))) {
+        return false;
+    }
+
+    for (int i = 0; i < KeyComboMax; i++) {
+        if (m_SpecialKeyCombos[i].enabled && event->keysym.sym == m_SpecialKeyCombos[i].keyCode) {
+            return true;
+        }
+    }
+    for (int i = 0; i < KeyComboMax; i++) {
+        if (m_SpecialKeyCombos[i].enabled && event->keysym.scancode == m_SpecialKeyCombos[i].scanCode) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
 {
     short keyCode;

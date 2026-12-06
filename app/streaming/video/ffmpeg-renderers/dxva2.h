@@ -36,6 +36,7 @@ private:
 
     int m_DisplayWidth;
     int m_DisplayHeight;
+    int m_TopViewportInsetPx = 0;
 
     AVBufferRef* m_HwDeviceContext;
 

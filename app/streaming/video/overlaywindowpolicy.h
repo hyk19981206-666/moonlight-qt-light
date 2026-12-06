@@ -3,6 +3,7 @@
 #include "utils.h"
 
 #include <QGuiApplication>
+#include <QWindow>
 #include <Qt>
 
 enum class OverlayWindowMode
@@ -46,5 +47,9 @@ inline bool usesParentCoordinates(OverlayWindowMode mode)
 {
     return mode == OverlayWindowMode::WaylandSubsurface;
 }
+
+void attachNativeOwner(QWindow* overlayWindow, void* nativeOwnerWindow);
+void detachNativeOwner(QWindow* overlayWindow);
+void applyClickThroughStyle(QWindow* overlayWindow);
 
 } // namespace OverlayWindowPolicy

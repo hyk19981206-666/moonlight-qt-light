@@ -131,8 +131,7 @@ NvHTTP::getCurrentGame(QString serverInfo)
     // GFE 2.8 started keeping currentgame set to the last game played. As a result, it no longer
     // has the semantics that its name would indicate. To contain the effects of this change as much
     // as possible, we'll force the current game to zero if the server isn't in a streaming session.
-    QString serverState = getXmlString(serverInfo, "state");
-    if (serverState.endsWith("_SERVER_BUSY"))
+    if (isServerBusy(serverInfo))
     {
         return getXmlString(serverInfo, "currentgame").toInt();
     }
@@ -140,6 +139,11 @@ NvHTTP::getCurrentGame(QString serverInfo)
     {
         return 0;
     }
+}
+
+bool NvHTTP::isServerBusy(const QString& serverInfo)
+{
+    return getXmlString(serverInfo, "state").endsWith("_SERVER_BUSY");
 }
 
 bool NvHTTP::supportsPhysicalDisplayMode(const QString& serverInfo)
@@ -386,7 +390,7 @@ NvHTTP::getDisplayModeList(QString serverInfo)
 }
 
 QVector<NvApp>
-NvHTTP::getAppList()
+NvHTTP::getAppList(bool requireComplete)
 {
     QString appxml = openConnectionToString(m_BaseUrlHttps,
                                             "applist",
@@ -434,6 +438,9 @@ NvHTTP::getAppList()
         }
     }
 
+    if (requireComplete && (xmlReader.hasError() || (!apps.isEmpty() && !apps.last().isInitialized()))) {
+        throw std::runtime_error("Invalid app list response");
+    }
     return apps;
 }
 
@@ -744,6 +751,9 @@ NvHTTP::openConnection(QUrl baseUrl,
     request.setAttribute(QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute, 0);
 #endif
 
+    if (m_CancelFlag && m_CancelFlag->load()) {
+        throw QtNetworkReplyException(QNetworkReply::OperationCanceledError, "Request cancelled");
+    }
     auto sslErrorsConnection = connect(m_Nam, &QNetworkAccessManager::sslErrors, this, &NvHTTP::handleSslErrors);
     auto pinnedConnection = PairedCertificate::enforce(m_Nam, this, m_ServerCert);
     QNetworkReply* reply = m_Nam->get(request);
@@ -765,6 +775,15 @@ NvHTTP::openConnection(QUrl baseUrl,
     if (timeoutMs) {
         QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
     }
+    QTimer cancellationPoll;
+    if (m_CancelFlag) {
+        connect(&cancellationPoll, &QTimer::timeout, &loop, [&] {
+            if (m_CancelFlag->load()) {
+                loop.quit();
+            }
+        });
+        cancellationPoll.start(50);
+    }
     if (logLevel >= NvLogLevel::NVLL_VERBOSE) {
         qInfo() << "Executing request:" << url.toString();
     }
@@ -785,6 +804,10 @@ NvHTTP::openConnection(QUrl baseUrl,
 #endif
     disconnect(sslErrorsConnection);
     disconnect(pinnedConnection);
+    if (m_CancelFlag && m_CancelFlag->load()) {
+        delete reply;
+        throw QtNetworkReplyException(QNetworkReply::OperationCanceledError, "Request cancelled");
+    }
     if (url.scheme() == QStringLiteral("https") &&
         (reply->error() == QNetworkReply::NoError ||
          !reply->sslConfiguration().peerCertificate().isNull()) &&

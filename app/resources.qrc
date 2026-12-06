@@ -52,6 +52,55 @@
         <file>res/fluent/menu-microphone.svg</file>
         <file>res/fluent/menu-close.svg</file>
         <file>res/fluent/menu-next.svg</file>
+        <file>res/uu/icons/add-host.svg</file>
+        <file>res/uu/icons/all-devices.svg</file>
+        <file>res/uu/icons/arrow-right.svg</file>
+        <file>res/uu/icons/brand-placeholder.svg</file>
+        <file>res/uu/icons/check.svg</file>
+        <file>res/uu/icons/chevron-down.svg</file>
+        <file>res/uu/icons/chevron-right.svg</file>
+        <file>res/uu/icons/chevron-up.svg</file>
+        <file>res/uu/icons/clipboard.svg</file>
+        <file>res/uu/icons/control-center.svg</file>
+        <file>res/uu/icons/delete-trash.svg</file>
+        <file>res/uu/icons/device-pc.svg</file>
+        <file>res/uu/icons/diagnostics.svg</file>
+        <file>res/uu/icons/display.svg</file>
+        <file>res/uu/icons/drag-handle.svg</file>
+        <file>res/uu/icons/exit-remote.svg</file>
+        <file>res/uu/icons/file-transfer.svg</file>
+        <file>res/uu/icons/folder.svg</file>
+        <file>res/uu/icons/fullscreen-enter.svg</file>
+        <file>res/uu/icons/fullscreen-exit.svg</file>
+        <file>res/uu/icons/gamepad.svg</file>
+        <file>res/uu/icons/info.svg</file>
+        <file>res/uu/icons/keyboard.svg</file>
+        <file>res/uu/icons/mic-muted.svg</file>
+        <file>res/uu/icons/mic-on.svg</file>
+        <file>res/uu/icons/more-grid.svg</file>
+        <file>res/uu/icons/more-vertical.svg</file>
+        <file>res/uu/icons/mouse.svg</file>
+        <file>res/uu/icons/network-signal.svg</file>
+        <file>res/uu/icons/quality.svg</file>
+        <file>res/uu/icons/radio-dot.svg</file>
+        <file>res/uu/icons/refresh.svg</file>
+        <file>res/uu/icons/rename-edit.svg</file>
+        <file>res/uu/icons/restart.svg</file>
+        <file>res/uu/icons/search.svg</file>
+        <file>res/uu/icons/security-shield.svg</file>
+        <file>res/uu/icons/settings.svg</file>
+        <file>res/uu/icons/shutdown.svg</file>
+        <file>res/uu/icons/sound-muted.svg</file>
+        <file>res/uu/icons/sound-on.svg</file>
+        <file>res/uu/icons/switch-screen.svg</file>
+        <file>res/uu/icons/tools-cube.svg</file>
+        <file>res/uu/icons/wake-power.svg</file>
+        <file>res/uu/icons/wallpaper.svg</file>
+        <file>res/uu/icons/window-close.svg</file>
+        <file>res/uu/icons/window-maximize.svg</file>
+        <file>res/uu/icons/window-minimize.svg</file>
+        <file>res/uu/icons/window-mode.svg</file>
+        <file>res/uu/icons/window-restore.svg</file>
         <file>res/fonts/Manrope-Regular.ttf</file>
         <file>res/fonts/Manrope-SemiBold.ttf</file>
         <file>res/fonts/Manrope-ExtraBold.ttf</file>

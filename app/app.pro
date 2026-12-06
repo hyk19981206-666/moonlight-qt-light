@@ -1,4 +1,4 @@
-QT += core quick network quickcontrols2 svg widgets gui-private
+QT += core quick network quickcontrols2 svg widgets gui-private concurrent
 !config_SL: QT += multimedia
 # Linux StatusNotifier requires a registered host, not just its watcher.
 # Keep builds without Qt D-Bus (e.g. embedded targets) supported.
@@ -58,6 +58,10 @@ DEFINES += QT_DEPRECATED_WARNINGS
 # You can also make your code fail to compile if you use deprecated APIs.
 # In order to do so, uncomment the following line.
 # You can also select to disable deprecated APIs only up to a certain version of Qt.
+# Custom Moonlight LightUI portable build: disable upstream in-app portable
+# overwrite updater so upstream packages never clobber custom UI.
+DEFINES += MOONLIGHT_UU_CUSTOM_PORTABLE
+
 DEFINES += QT_DISABLE_DEPRECATED_BEFORE=0x060000    # disables all the APIs deprecated before Qt 6.0.0
 
 win32 {
@@ -255,6 +259,8 @@ SOURCES += \
     backend/nvhttp.cpp \
     backend/nvpairingmanager.cpp \
     backend/computermanager.cpp \
+    backend/desktopresolver.cpp \
+    backend/powercommandresolver.cpp \
     backend/boxartmanager.cpp \
     backend/richpresencemanager.cpp \
     cli/commandlineparser.cpp \
@@ -272,13 +278,18 @@ SOURCES += \
     streaming/input/input.cpp \
     streaming/input/keyboard.cpp \
     streaming/input/mouse.cpp \
+    streaming/input/streamoverlayinputcontroller.cpp \
     streaming/input/touchpad.cpp \
     streaming/input/reltouch.cpp \
     streaming/session.cpp \
+    streaming/streamruntimecontrollers.cpp \
     streaming/filemappingclient.cpp \
     streaming/filemappingwebsocket.cpp \
     streaming/filemappingprotocoladapter.cpp \
     streaming/filemappingux.cpp \
+    streaming/uploadcompanion/companionhostsettings.cpp \
+    streaming/uploadcompanion/uploadcompanionclient.cpp \
+    streaming/uploadcompanion/uploadqueueengine.cpp \
     streaming/clipboardhelperclient.cpp \
     streaming/clipboardipc.cpp \
     streaming/audio/audio.cpp \
@@ -287,6 +298,11 @@ SOURCES += \
     streaming/bandwidth.cpp \
     gui/computermodel.cpp \
     gui/appmodel.cpp \
+    gui/desktoplaunchbackend.cpp \
+    gui/desktoplaunchcontroller.cpp \
+    gui/devicetoolbarorderstore.cpp \
+    gui/filetransfercontroller.cpp \
+    gui/hostpowercontroller.cpp \
     streaming/streamutils.cpp \
     backend/autoupdatechecker.cpp \
     backend/portableupdateinstaller.cpp \
@@ -296,11 +312,16 @@ SOURCES += \
     gui/windowplacement.cpp \
     gui/windowsdisplaygeometry.cpp \
     gui/windowswindowchrome.cpp \
+    streaming/video/cascademenulayout.cpp \
     streaming/video/overlaymanager.cpp \
     streaming/video/overlaymenupanel.cpp \
     streaming/video/overlaybuttonposition.cpp \
     streaming/video/overlaymenubutton.cpp \
     streaming/video/overlaytoast.cpp \
+    streaming/video/streamcontrolbarwindow.cpp \
+    streaming/video/streamnetworkmetrics.cpp \
+    streaming/video/streamnetworkoverlaywindow.cpp \
+    streaming/video/streamviewportgeometry.cpp \
     backend/systemproperties.cpp \
     backend/usbforwardingenvironment.cpp \
     backend/usbforwardingbackend.cpp \
@@ -335,6 +356,8 @@ HEADERS += \
     backend/usbforwardingcapability.h \
     backend/nvpairingmanager.h \
     backend/computermanager.h \
+    backend/desktopresolver.h \
+    backend/powercommandresolver.h \
     backend/boxartmanager.h \
     backend/richpresencemanager.h \
     cli/commandlineparser.h \
@@ -349,12 +372,17 @@ HEADERS += \
     streaming/input/keyboardstate.h \
     streaming/input/mousemodestatus.h \
     streaming/input/remotecursorupdate.h \
+    streaming/input/streamoverlayinputcontroller.h \
     streaming/session.h \
+    streaming/streamruntimecontrollers.h \
     streaming/videocallbacks.h \
     streaming/filemappingclient.h \
     streaming/filemappingwebsocket.h \
     streaming/filemappingprotocoladapter.h \
     streaming/filemappingux.h \
+    streaming/uploadcompanion/companionhostsettings.h \
+    streaming/uploadcompanion/uploadcompanionclient.h \
+    streaming/uploadcompanion/uploadqueueengine.h \
     streaming/clipboardhelperclient.h \
     streaming/clipboardipc.h \
     streaming/audio/renderers/renderer.h \
@@ -366,6 +394,12 @@ HEADERS += \
     streaming/audio/renderers/sdl.h \
     gui/computermodel.h \
     gui/appmodel.h \
+    gui/desktoplaunchbackend.h \
+    gui/desktoplaunchcontroller.h \
+    gui/powerdisconnectintent.h \
+    gui/devicetoolbarorderstore.h \
+    gui/filetransfercontroller.h \
+    gui/hostpowercontroller.h \
     streaming/video/decoder.h \
     streaming/bandwidth.h \
     streaming/streamutils.h \
@@ -377,6 +411,7 @@ HEADERS += \
     gui/windowplacement.h \
     gui/windowsdisplaygeometry.h \
     gui/windowswindowchrome.h \
+    streaming/video/cascademenulayout.h \
     streaming/video/overlaymanager.h \
     streaming/video/overlaymenupanel.h \
     streaming/video/overlaybuttonposition.h \
@@ -386,6 +421,12 @@ HEADERS += \
     streaming/video/overlaymenubutton.h \
     streaming/video/overlaytoasteventstate.h \
     streaming/video/overlaytoast.h \
+    streaming/video/streamcontrolbarwindow.h \
+    streaming/video/streamnetworkmetrics.h \
+    streaming/video/compactnetworkcadence.h \
+    streaming/video/streamnetworkoverlaywindow.h \
+    streaming/video/streamviewportgeometry.h \
+    streaming/video/uuiconrenderer.h \
     backend/systemproperties.h \
     backend/statusnotifierhost.h \
     gui/quitawareapplication.h \

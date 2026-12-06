@@ -1,7 +1,9 @@
 #include <Limelight.h>
 #include "SDL_compat.h"
+#include "streamoverlayinputcontroller.h"
 #include "streaming/session.h"
 #include "streaming/streamutils.h"
+#include "streaming/video/streamviewportgeometry.h"
 #include "settings/mappingmanager.h"
 #include "path.h"
 #include "utils.h"
@@ -447,6 +449,18 @@ void SdlInputHandler::getWindowCoordinateSize(int* width, int* height) const
     SDL_GetWindowSize(m_Window, width, height);
 }
 
+void SdlInputHandler::setViewportTopInset(int topInsetPx)
+{
+    const int sanitized = qMax(0, topInsetPx);
+    if (m_ViewportTopInsetPx == sanitized) {
+        return;
+    }
+    m_ViewportTopInsetPx = sanitized;
+    if (m_Window != nullptr) {
+        updatePointerRegionLock();
+    }
+}
+
 SDL_Rect SdlInputHandler::getVideoRegion() const
 {
     int width, height;
@@ -456,12 +470,16 @@ SDL_Rect SdlInputHandler::getVideoRegion() const
 
 SDL_Rect SdlInputHandler::getVideoRegion(int windowWidth, int windowHeight) const
 {
-    SDL_Rect region = { 0, 0, windowWidth, windowHeight };
-    if (!m_VideoStretched) {
-        SDL_Rect source = { 0, 0, m_StreamWidth, m_StreamHeight };
-        StreamUtils::scaleSourceToDestinationSurface(&source, &region);
-    }
-    return region;
+    const auto layout = StreamViewportGeometry::computeWithExplicitTopInset(
+        windowWidth, windowHeight,
+        m_StreamWidth, m_StreamHeight,
+        m_ViewportTopInsetPx, m_VideoStretched);
+    return {
+        layout.videoRect.x(),
+        layout.videoRect.y(),
+        layout.videoRect.width(),
+        layout.videoRect.height()
+    };
 }
 
 int SdlInputHandler::getLocalCursorMode() const
@@ -809,7 +827,26 @@ void SdlInputHandler::updateRemoteCursor(const RemoteCursorUpdate& update)
     }
 }
 
-void SdlInputHandler::notifyFocusLost()
+bool SdlInputHandler::isUngrabInputComboEvent(const SDL_KeyboardEvent* event) const
+{
+    if (!isSpecialKeyComboEvent(event)) {
+        return false;
+    }
+    // Match the keyboard dispatch order: a keycode binding wins over scancodes.
+    for (const auto& combo : m_SpecialKeyCombos) {
+        if (combo.enabled && event->keysym.sym == combo.keyCode) {
+            return combo.keyCombo == KeyComboUngrabInput;
+        }
+    }
+    for (const auto& combo : m_SpecialKeyCombos) {
+        if (combo.enabled && event->keysym.scancode == combo.scanCode) {
+            return combo.keyCombo == KeyComboUngrabInput;
+        }
+    }
+    return false;
+}
+
+void SdlInputHandler::notifyFocusLost(bool releaseCaptureAndKeys)
 {
     Uint32 windowFlags = SDL_GetWindowFlags(m_Window);
 
@@ -824,6 +861,10 @@ void SdlInputHandler::notifyFocusLost()
 #ifdef HAVE_WINDOWS_PEN_INPUT
     cancelWindowsPenInput(true);
 #endif
+
+    if (!releaseCaptureAndKeys) {
+        return;
+    }
 
     // Release mouse cursor when another window is activated (e.g. by using ALT+TAB).
     // This lets user to interact with our window's title bar and with the buttons in it.
@@ -843,7 +884,8 @@ void SdlInputHandler::notifyFocusGained()
 #ifdef Q_OS_WIN32
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
-    if (SDL_GetWindowWMInfo(m_Window, &info) && info.subsystem == SDL_SYSWM_WINDOWS) {
+    if (m_Window != nullptr && SDL_GetWindowWMInfo(m_Window, &info) &&
+        info.subsystem == SDL_SYSWM_WINDOWS) {
         ImmAssociateContext(info.info.win.window, NULL);
     }
 #endif
@@ -857,6 +899,39 @@ bool SdlInputHandler::isCaptureActive()
 
     // Some platforms don't support SDL_SetRelativeMouseMode
     return m_FakeMouseCaptureActive;
+}
+
+StreamOverlayInput::CaptureSnapshot SdlInputHandler::captureSnapshot() const
+{
+    using namespace StreamOverlayInput;
+    CaptureSnapshot snapshot;
+    snapshot.mouseMode = !isAbsoluteMouseMode() ? MouseInputMode::Relative :
+        (m_MouseMode == StreamingPreferences::MM_ABSOLUTE_VIDEO ?
+            MouseInputMode::AbsoluteVideo : MouseInputMode::AbsoluteLocal);
+    if (m_CaptureSystemKeysMode == StreamingPreferences::CSK_FULLSCREEN) {
+        snapshot.sysKeysMode = SysKeysCaptureMode::Fullscreen;
+    } else if (m_CaptureSystemKeysMode != StreamingPreferences::CSK_OFF) {
+        snapshot.sysKeysMode = SysKeysCaptureMode::Always;
+    }
+    snapshot.localCursorVisible = SDL_ShowCursor(SDL_QUERY) == SDL_ENABLE;
+    if (m_Window == nullptr) {
+        return snapshot;
+    }
+    snapshot.relativeModeActive = SDL_GetRelativeMouseMode() == SDL_TRUE;
+    snapshot.fakeCaptureActive = m_FakeMouseCaptureActive;
+    snapshot.wasCaptured = snapshot.relativeModeActive || snapshot.fakeCaptureActive;
+#if SDL_VERSION_ATLEAST(2, 0, 15)
+    snapshot.windowMouseGrabbed = SDL_GetWindowMouseGrab(m_Window) == SDL_TRUE;
+#else
+    snapshot.windowMouseGrabbed = SDL_GetWindowGrab(m_Window) == SDL_TRUE;
+#endif
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    snapshot.pointerRegionLocked = snapshot.wasCaptured && SDL_GetWindowMouseRect(m_Window) != nullptr;
+#else
+    snapshot.pointerRegionLocked = snapshot.wasCaptured && isAbsoluteMouseMode() &&
+        m_PointerRegionLockActive && snapshot.windowMouseGrabbed;
+#endif
+    return snapshot;
 }
 
 void SdlInputHandler::updateKeyboardGrabState()
@@ -908,17 +983,24 @@ bool SdlInputHandler::isSystemKeyCaptureActive()
 
 void SdlInputHandler::setCaptureActive(bool active)
 {
+    if (m_Window == nullptr) {
+        return;
+    }
     if (active) {
-        // If we're in relative mode, try to activate SDL's relative mouse mode
-        if (isAbsoluteMouseMode() || SDL_SetRelativeMouseMode(SDL_TRUE) < 0) {
-            m_FakeMouseCaptureActive = true;
+        const bool absolute = isAbsoluteMouseMode();
+        const SDL_bool relative = absolute ? SDL_FALSE : SDL_TRUE;
+        if (SDL_GetRelativeMouseMode() != relative) {
+            SDL_SetRelativeMouseMode(relative);
+        }
+        m_FakeMouseCaptureActive = SDL_GetRelativeMouseMode() != SDL_TRUE;
+        if (m_FakeMouseCaptureActive) {
             // Relative mouse mode didn't work or was disabled, so apply the
             // cursor shape and visibility directly.
             applyCapturedCursorState();
         }
 
         // Synchronize the client and host cursor when activating absolute capture
-        if (isAbsoluteMouseMode()) {
+        if (absolute) {
             int mouseX, mouseY;
             int windowX, windowY;
 
@@ -957,13 +1039,13 @@ void SdlInputHandler::setCaptureActive(bool active)
             SDL_SetCursor(SDL_GetDefaultCursor());
         }
 
+        if (SDL_GetRelativeMouseMode() == SDL_TRUE) {
+            SDL_SetRelativeMouseMode(SDL_FALSE);
+        }
         if (m_FakeMouseCaptureActive) {
             // Display the cursor again
             SDL_ShowCursor(SDL_ENABLE);
             m_FakeMouseCaptureActive = false;
-        }
-        else {
-            SDL_SetRelativeMouseMode(SDL_FALSE);
         }
     }
 

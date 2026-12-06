@@ -2172,16 +2172,45 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
 
     // Flip stats windows roughly every second
     if (LiGetMicroseconds() > m_ActiveWndVideoStats.measurementStartUs + 1000000) {
-        // Update overlay stats if it's enabled
-        if (Session::get()->getOverlayManager().isOverlayEnabled(Overlay::OverlayDebug)) {
+        Session* activeSession = Session::get();
+        const bool needDebugOverlay = activeSession != nullptr &&
+                                      activeSession->getOverlayManager().isOverlayEnabled(Overlay::OverlayDebug);
+        const bool needCompactOverlay = activeSession != nullptr &&
+                                        activeSession->isCompactNetworkOverlayEnabled();
+        if (needDebugOverlay || needCompactOverlay) {
             VIDEO_STATS lastTwoWndStats = {};
             addVideoStats(m_LastWndVideoStats, lastTwoWndStats);
             addVideoStats(m_ActiveWndVideoStats, lastTwoWndStats);
 
-            stringifyVideoStats(lastTwoWndStats,
-                                Session::get()->getOverlayManager().getOverlayText(Overlay::OverlayDebug),
-                                Session::get()->getOverlayManager().getOverlayMaxTextLength());
-            Session::get()->getOverlayManager().setOverlayTextUpdated(Overlay::OverlayDebug);
+            if (needDebugOverlay) {
+                stringifyVideoStats(lastTwoWndStats,
+                                    activeSession->getOverlayManager().getOverlayText(Overlay::OverlayDebug),
+                                    activeSession->getOverlayManager().getOverlayMaxTextLength());
+                activeSession->getOverlayManager().setOverlayTextUpdated(Overlay::OverlayDebug);
+            }
+            if (needCompactOverlay) {
+                StreamNetworkMetrics::DecoderMetricsSample sample;
+                sample.hasFps = lastTwoWndStats.renderedFrames > 0 || lastTwoWndStats.receivedFrames > 0;
+                sample.renderedFps = lastTwoWndStats.renderedFrames > 0
+                                         ? lastTwoWndStats.renderedFps
+                                         : lastTwoWndStats.receivedFps;
+                sample.hasDecodeTime = lastTwoWndStats.decodedFrames > 0;
+                if (sample.hasDecodeTime) {
+                    sample.decodeTimeMs = static_cast<double>(lastTwoWndStats.totalDecodeTimeUs) /
+                                          static_cast<double>(lastTwoWndStats.decodedFrames) / 1000.0;
+                }
+                sample.hasFrameLoss = lastTwoWndStats.totalFrames > 0;
+                if (sample.hasFrameLoss) {
+                    sample.frameLossPercent = static_cast<double>(lastTwoWndStats.networkDroppedFrames) *
+                                              100.0 / static_cast<double>(lastTwoWndStats.totalFrames);
+                }
+                if (m_VideoDecoderCtx != nullptr) {
+                    sample.width = m_VideoDecoderCtx->width;
+                    sample.height = m_VideoDecoderCtx->height;
+                }
+                sample.publishedAtUs = LiGetMicroseconds();
+                activeSession->publishDecoderNetworkMetrics(sample);
+            }
         }
 
         // Accumulate these values into the global stats

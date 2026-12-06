@@ -47,13 +47,28 @@ AutoUpdateChecker::AutoUpdateChecker(QObject *parent) :
             this, &AutoUpdateChecker::onPortableUpdateFailed);
 }
 
+bool AutoUpdateChecker::isCustomPortableUpdatesDisabled() const
+{
+#if defined(MOONLIGHT_UU_CUSTOM_PORTABLE)
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool AutoUpdateChecker::supportsInAppUpdate() const
 {
+    if (isCustomPortableUpdatesDisabled()) {
+        return false;
+    }
     return m_PortableUpdateInstaller->supportsInAppUpdate();
 }
 
 bool AutoUpdateChecker::supportsUpdateCheck() const
 {
+    if (isCustomPortableUpdatesDisabled()) {
+        return false;
+    }
 #if defined(Q_OS_WIN32) || defined(Q_OS_DARWIN) || defined(STEAM_LINK) || defined(APP_IMAGE)
     return true;
 #else
@@ -63,12 +78,21 @@ bool AutoUpdateChecker::supportsUpdateCheck() const
 
 void AutoUpdateChecker::installUpdate(QString url)
 {
+    if (isCustomPortableUpdatesDisabled()) {
+        qInfo() << "Blocked official overwrite update in custom portable build";
+        emit onPortableUpdateFailed(tr("定制便携版已禁用官方覆盖更新，请使用本项目部署脚本升级。"));
+        return;
+    }
     const QString expectedDigest = url == m_UpdateDownloadUrl ? m_UpdateAssetDigest : QString();
     m_PortableUpdateInstaller->installUpdate(url, expectedDigest);
 }
 
 void AutoUpdateChecker::start()
 {
+    if (isCustomPortableUpdatesDisabled()) {
+        qInfo() << "Skipping automatic upstream update check in custom portable build";
+        return;
+    }
     checkForUpdates();
 }
 

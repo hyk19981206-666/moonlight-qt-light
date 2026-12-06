@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include "renderer.h"
 #include "swframemapper.h"
 
@@ -32,6 +33,7 @@ private:
     static void ffNoopFree(void *opaque, uint8_t *data);
 
     int m_VideoFormat;
+    std::atomic<int> m_TopViewportInsetPx { 0 };
     SDL_Renderer* m_Renderer;
     SDL_Texture* m_Texture;
     SDL_Texture* m_OverlayTextures[Overlay::OverlayMax];

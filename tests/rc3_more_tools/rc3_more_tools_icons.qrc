@@ -1,0 +1,15 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="res/uu/icons/file-transfer.svg">../../app/res/uu/icons/file-transfer.svg</file>
+        <file alias="res/uu/icons/diagnostics.svg">../../app/res/uu/icons/diagnostics.svg</file>
+        <file alias="res/uu/icons/network-signal.svg">../../app/res/uu/icons/network-signal.svg</file>
+        <file alias="res/uu/icons/display.svg">../../app/res/uu/icons/display.svg</file>
+        <file alias="res/uu/icons/wake-power.svg">../../app/res/uu/icons/wake-power.svg</file>
+        <file alias="res/uu/icons/restart.svg">../../app/res/uu/icons/restart.svg</file>
+        <file alias="res/uu/icons/shutdown.svg">../../app/res/uu/icons/shutdown.svg</file>
+        <file alias="res/uu/icons/settings.svg">../../app/res/uu/icons/settings.svg</file>
+        <file alias="res/uu/icons/drag-handle.svg">../../app/res/uu/icons/drag-handle.svg</file>
+        <file alias="res/uu/icons/chevron-right.svg">../../app/res/uu/icons/chevron-right.svg</file>
+        <file alias="res/uu/icons/more-grid.svg">../../app/res/uu/icons/more-grid.svg</file>
+    </qresource>
+</RCC>

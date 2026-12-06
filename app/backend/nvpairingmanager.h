@@ -15,7 +15,14 @@ public:
         PAIRED,
         PIN_WRONG,
         FAILED,
-        ALREADY_IN_PROGRESS
+        ALREADY_IN_PROGRESS,
+        CERTIFICATE_MISMATCH
+    };
+
+    struct DesktopRequest {
+        int pinTimeoutMs;
+        std::shared_ptr<std::atomic_bool> cancelled;
+        QString pairName;
     };
 
     explicit NvPairingManager(NvComputer* computer);
@@ -23,7 +30,7 @@ public:
     ~NvPairingManager();
 
     PairState
-    pair(QString appVersion, QString pin, QSslCertificate& serverCert);
+    pair(QString appVersion, QString pin, QSslCertificate& serverCert, DesktopRequest* desktop = nullptr);
 
 private:
     QByteArray

@@ -1,37 +1,73 @@
-import QtQuick 2.0
+pragma ComponentBehavior: Bound
+import QtQuick
 import QtQuick.Controls
 
 import "theme"
 
-// 全应用的对话框外壳：方角 Panel + 硬投影 + 左侧强调粗条，标题走宽字距大写。
-// 内容和按钮由各个调用点自己填，这里只管壳。
+// 全应用的 UU 浅色圆角对话框外壳：白底卡片 + 柔和投影 + 半透明暗幕 + 浅底页脚。
+// 完整保留 Dialog 继承、standardButtons、standardButton(...)、DialogButtonBox 按钮角色、
+// 方向键导航与 stackView 判空焦点恢复。
 Dialog {
     id: control
 
     modal: true
     anchors.centerIn: Overlay.overlay
 
-    topPadding: Theme.spaceXl
-    bottomPadding: Theme.spaceXl
-    // 左边多让出粗条的宽度，否则内容会压在粗条上
-    leftPadding: Theme.spaceXl + Theme.accentBar
-    rightPadding: Theme.spaceXl
+    leftInset: 0
+    topInset: 0
+    rightInset: 0
+    bottomInset: 0
 
-    background: Panel {
-        fill: Theme.surfaceLayer
-        accentBarColor: Theme.accent
-        accentBarWidth: Theme.accentBar
+    topPadding: 20
+    bottomPadding: 20
+    leftPadding: 24
+    rightPadding: 24
+
+    background: Item {
+        // 轻量多层柔和投影，避免 MultiEffect 在动态弹窗尺寸变化时产生裁剪误差
+        Rectangle {
+            anchors.fill: parent
+            anchors.leftMargin: -8
+            anchors.rightMargin: -8
+            anchors.topMargin: -4
+            anchors.bottomMargin: -12
+            radius: UuTheme.radiusMd + 6
+            color: UuTheme.withAlpha(UuTheme.shadowMenuColor, 0.04)
+        }
+        Rectangle {
+            anchors.fill: parent
+            anchors.leftMargin: -4
+            anchors.rightMargin: -4
+            anchors.topMargin: -2
+            anchors.bottomMargin: -6
+            radius: UuTheme.radiusMd + 3
+            color: UuTheme.withAlpha(UuTheme.shadowMenuColor, 0.06)
+        }
+        Rectangle {
+            anchors.fill: parent
+            anchors.leftMargin: -1
+            anchors.rightMargin: -1
+            anchors.topMargin: 0
+            anchors.bottomMargin: -3
+            radius: UuTheme.radiusMd + 1
+            color: UuTheme.withAlpha(UuTheme.shadowMenuColor, 0.06)
+        }
+        Rectangle {
+            anchors.fill: parent
+            radius: UuTheme.radiusMd
+            color: UuTheme.bgCard
+            border.width: 1
+            border.color: UuTheme.borderCard
+        }
     }
 
-    // 遮罩用 ink 而不是默认的半透明黑，和各页的壁纸遮罩同一个底色
     Overlay.modal: Rectangle {
-        color: Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b, 0.66)
+        color: UuTheme.bgModalBackdrop
     }
 
     header: Item {
-        // 没设 title 的对话框（绝大多数消息框）不占高度
         visible: control.title !== ""
-        implicitHeight: visible ? titleText.implicitHeight + Theme.spaceXl + Theme.spaceMd : 0
+        implicitHeight: visible ? Math.max(52, titleText.implicitHeight + 32) : 0
 
         Text {
             id: titleText
@@ -39,18 +75,15 @@ Dialog {
             anchors {
                 left: parent.left
                 right: parent.right
-                top: parent.top
-                leftMargin: control.leftPadding
-                rightMargin: control.rightPadding
-                topMargin: Theme.spaceLg
+                verticalCenter: parent.verticalCenter
+                leftMargin: 24
+                rightMargin: 24
             }
             text: control.title
-            color: Theme.text
-            font.family: Theme.fontSans
-            font.pointSize: Theme.fontCardTitle
-            font.weight: Font.ExtraBold
-            font.capitalization: Font.AllUppercase
-            font.letterSpacing: Theme.tracking(Theme.fontCardTitle, 0.08)
+            color: UuTheme.textPrimary
+            font.family: UuTheme.fontFamilySans
+            font.pixelSize: UuTheme.fontSizeSectionTitle
+            font.weight: Font.Bold
             elide: Text.ElideRight
         }
 
@@ -59,38 +92,126 @@ Dialog {
                 left: parent.left
                 right: parent.right
                 bottom: parent.bottom
-                leftMargin: control.leftPadding
-                rightMargin: control.rightPadding
+                leftMargin: 1
+                rightMargin: 1
             }
             height: 1
-            color: Theme.line
+            color: UuTheme.borderDivider
             visible: parent.visible
         }
     }
 
-    // 按钮区。不覆盖的话 FluentWinUI3 会自己垫一块圆角底板（那块比 Panel 亮一档的
-    // 深蓝），按钮也还是圆角胶囊 —— 添加主机那个框看起来「很奇怪」就是这个原因。
-    // NavigableMessageDialog 有自己的 footer（它要 helpRequested），会覆盖这一份。
+    // 底部浅色按钮栏（#F7FBFC + 顶部分割线 + 右对齐 34 dp 圆角按钮）
+    // NavigableMessageDialog 有自己的 footer（处理 helpRequested），会覆盖这一份并保持同款视觉。
     footer: DialogButtonBox {
         visible: count > 0
         standardButtons: control.standardButtons
 
-        padding: Theme.spaceXl
-        topPadding: 0
-        spacing: Theme.spaceSm
+        leftInset: 0
+        topInset: 0
+        rightInset: 0
+        bottomInset: 0
+        topPadding: 14
+        bottomPadding: 14
+        leftPadding: 24
+        rightPadding: 24
+        spacing: UuTheme.spaceSm
         alignment: Qt.AlignRight
 
-        background: Item {}
+        background: Item {
+            implicitHeight: UuTheme.dialogFooterHeight
+            Rectangle {
+                anchors.fill: parent
+                anchors.leftMargin: 1
+                anchors.rightMargin: 1
+                anchors.bottomMargin: 1
+                radius: UuTheme.radiusMd - 1
+                color: UuTheme.bgDialogFooter
+            }
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.leftMargin: 1
+                anchors.rightMargin: 1
+                height: UuTheme.radiusMd
+                color: UuTheme.bgDialogFooter
+            }
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.leftMargin: 1
+                anchors.rightMargin: 1
+                height: 1
+                color: UuTheme.borderDivider
+            }
+        }
 
-        delegate: HardButton {
+        delegate: Button {
+            id: footerBtn
+
+            readonly property Item __focusFrameTarget: null
+            readonly property bool isPrimaryRole:
+                DialogButtonBox.buttonRole === DialogButtonBox.AcceptRole
+                || DialogButtonBox.buttonRole === DialogButtonBox.YesRole
+                || DialogButtonBox.buttonRole === DialogButtonBox.ApplyRole
+
+            implicitWidth: Math.max(84, btnText.implicitWidth + 32)
+            implicitHeight: UuTheme.dialogButtonHeight
+            leftInset: 0
+            topInset: 0
+            rightInset: 0
+            bottomInset: 0
+            padding: 0
+            spacing: 0
+            hoverEnabled: true
+
+            HoverHandler {
+                cursorShape: footerBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+            }
+
+            contentItem: Text {
+                id: btnText
+                text: footerBtn.text
+                font.family: UuTheme.fontFamilySans
+                font.pixelSize: 13
+                font.weight: footerBtn.isPrimaryRole ? Font.Medium : Font.Normal
+                color: footerBtn.isPrimaryRole
+                       ? UuTheme.textOnAccent
+                       : (footerBtn.enabled ? UuTheme.textPrimary : UuTheme.textDisabled)
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
+            }
+
+            background: Rectangle {
+                radius: UuTheme.radiusSm
+                color: footerBtn.isPrimaryRole
+                       ? UuTheme.dialogPrimaryButtonBg(footerBtn.enabled, footerBtn.down, footerBtn.hovered)
+                       : UuTheme.secondaryButtonBg(footerBtn.enabled, footerBtn.down, footerBtn.hovered)
+                border.width: footerBtn.visualFocus ? 2 : (footerBtn.isPrimaryRole ? 0 : 1)
+                border.color: footerBtn.visualFocus
+                              ? (footerBtn.isPrimaryRole ? UuTheme.accentPressed : UuTheme.focusRingColor)
+                              : UuTheme.borderControl
+            }
+
             Keys.onReturnPressed: clicked()
             Keys.onEnterPressed: clicked()
-            Keys.onRightPressed: nextItemInFocusChain(true).forceActiveFocus(Qt.TabFocusReason)
-            Keys.onLeftPressed: nextItemInFocusChain(false).forceActiveFocus(Qt.TabFocusReason)
+            Keys.onRightPressed: {
+                var next = nextItemInFocusChain(true)
+                if (next) {
+                    next.forceActiveFocus(Qt.TabFocusReason)
+                }
+            }
+            Keys.onLeftPressed: {
+                var prev = nextItemInFocusChain(false)
+                if (prev) {
+                    prev.forceActiveFocus(Qt.TabFocusReason)
+                }
+            }
 
-            // 向上退回内容区。焦点链的上一项不一定还在对话框里 —— 纯消息框的按钮行
-            // 上面没有可聚焦的东西，一路往回会绕到模态遮罩背后的页面上去，所以先确认
-            // 它确实在 contentItem 之内，不在就只吃掉按键。
+            // 向上退回内容区；确认目标在 contentItem 之内，避免绕出模态遮罩
             Keys.onUpPressed: {
                 var prev = nextItemInFocusChain(false)
                 for (var item = prev; item; item = item.parent) {
@@ -107,6 +228,8 @@ Dialog {
         // We must force focus back to the last item. If we don't,
         // gamepad and keyboard navigation will break after a
         // dialog appears.
-        stackView.forceActiveFocus()
+        if (typeof stackView !== "undefined" && stackView) {
+            stackView.forceActiveFocus()
+        }
     }
 }

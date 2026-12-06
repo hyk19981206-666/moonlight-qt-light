@@ -27,6 +27,7 @@ public:
 
     // Must be called before any QAbstractListModel functions
     Q_INVOKABLE void initialize(ComputerManager* computerManager, int computerIndex, bool showHiddenGames);
+    Q_INVOKABLE bool initializeForHost(ComputerManager* computerManager, const QString& hostUuid, bool showHiddenGames);
 
     Q_INVOKABLE Session* createSessionForApp(int appIndex, const QString& displayId = QString());
 
@@ -86,16 +87,20 @@ signals:
     void computerLost();
 
 private:
+    NvComputer* computer() const;
+    bool isAppRow(int row) const;
+    void handleHostRemoval();
     void updateAppList(QVector<NvApp> newList);
 
     QVector<NvApp> getVisibleApps(const QVector<NvApp>& appList);
 
     bool isAppCurrentlyVisible(const NvApp& app);
 
-    NvComputer* m_Computer = nullptr;
+    QString m_HostUuid;
+    quint64 m_HostInstance = 0;
     BoxArtManager m_BoxArtManager;
-    ComputerManager* m_ComputerManager;
+    ComputerManager* m_ComputerManager = nullptr;
     QVector<NvApp> m_VisibleApps, m_AllApps;
-    int m_CurrentGameId;
-    bool m_ShowHiddenGames;
+    int m_CurrentGameId = 0;
+    bool m_ShowHiddenGames = false;
 };

@@ -20,7 +20,8 @@ class ComputerModel : public QAbstractListModel
         DetailsRole,
         HostUuidRole,
         PhysicalDisplayModeRole,
-        SupportsPhysicalDisplayModeRole
+        SupportsPhysicalDisplayModeRole,
+        ActiveAddressRole
     };
 
 public:
@@ -60,9 +61,16 @@ public:
     // Undo a setActiveAddressForComputer() pin and go back to automatic selection.
     Q_INVOKABLE bool resetToAutomaticAddressForComputer(int computerIndex);
 
+    Q_INVOKABLE QVariantList getAllComputers() const;
+
+    Q_INVOKABLE QVariantMap getComputerInfo(int computerIndex) const;
+
+    Q_INVOKABLE int indexOfHostUuid(const QString& hostUuid) const;
+
 signals:
     void pairingCompleted(QVariant error);
     void connectionTestCompleted(int result, QString blockedPorts);
+    void computersSnapshotChanged();
 
 private slots:
     void handleComputerStateChanged(NvComputer* computer);
@@ -70,6 +78,7 @@ private slots:
     void handlePairingCompleted(NvComputer* computer, QString error);
 
 private:
+    NvComputer* computerAt(int row) const;
     QVector<NvComputer*> m_Computers;
-    ComputerManager* m_ComputerManager;
+    ComputerManager* m_ComputerManager = nullptr;
 };

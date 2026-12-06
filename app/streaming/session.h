@@ -1,5 +1,8 @@
 #pragma once
 
+#include <QPointer>
+
+#include <QList>
 #include <QSemaphore>
 #include <QPoint>
 #include <QJsonArray>
@@ -7,6 +10,7 @@
 
 #include <atomic>
 #include <memory>
+#include <functional>
 #include <mutex>
 #include <optional>
 
@@ -14,11 +18,27 @@
 #include <opus_multistream.h>
 #include "settings/streamingpreferences.h"
 #include "input/input.h"
+#include "input/streamoverlayinputcontroller.h"
 #include "video/decoder.h"
 #include "audio/renderers/renderer.h"
 #include "video/overlaymanager.h"
 #include "video/overlaymenupanel.h"
 #include "video/overlaymenubutton.h"
+#include "video/streamcontrolbarwindow.h"
+#include "gui/powerdisconnectintent.h"
+#ifdef Q_OS_WIN32
+// Windows SDK headers may already have defined min when this header is included.
+#pragma push_macro("min")
+#undef min
+#endif
+#include "video/compactnetworkcadence.h"
+#ifdef Q_OS_WIN32
+#pragma pop_macro("min")
+#endif
+#include "video/streamnetworkmetrics.h"
+#include "video/streamnetworkoverlaywindow.h"
+#include "video/streamviewportgeometry.h"
+#include "streamruntimecontrollers.h"
 #include "backend/usbforwardingtunnel.h"
 #include "video/overlaytoast.h"
 #ifndef STEAM_LINK
@@ -134,10 +154,31 @@ public:
                      std::optional<bool> launchUseVdd = std::nullopt);
     virtual ~Session();
 
+    static Session* createDesktopSession(std::unique_ptr<NvComputer> computer, NvApp app,
+                                         const QString& displayName, std::optional<bool> useVdd,
+                                         std::function<bool(NvComputer&)> revalidateHost);
+    void invalidatePreparedDesktopLaunch() { m_RevalidateDesktopHost = {}; }
+    static Session* startingOrActiveSession() { return s_StartingOrActiveSession.data(); }
+    QString hostUuid() const;
+    void raiseStreamingWindow();
+
     Q_INVOKABLE bool initialize(QQuickWindow* qtWindow);
     Q_INVOKABLE void start();
     Q_INVOKABLE void interrupt();
+    Q_INVOKABLE void requestDisconnect();
+    void requestDisconnect(const PowerDisconnectIntent::DisconnectRequest& request,
+                           PowerDisconnectIntent::Completion completion);
     Q_PROPERTY(QStringList launchWarnings MEMBER m_LaunchWarnings NOTIFY launchWarningsChanged);
+    Q_PROPERTY(bool keepMainWindowVisible READ keepMainWindowVisible WRITE setKeepMainWindowVisible NOTIFY keepMainWindowVisibleChanged);
+
+    bool keepMainWindowVisible() const { return m_KeepMainWindowVisible; }
+    void setKeepMainWindowVisible(bool keep)
+    {
+        if (m_KeepMainWindowVisible != keep) {
+            m_KeepMainWindowVisible = keep;
+            emit keepMainWindowVisibleChanged();
+        }
+    }
 
     static
     void getDecoderInfo(SDL_Window* window,
@@ -163,6 +204,13 @@ public:
         return m_OverlayManager;
     }
 
+    bool isCompactNetworkOverlayEnabled() const
+    {
+        return m_CompactNetworkOverlayVisible.load(std::memory_order_acquire);
+    }
+
+    void publishDecoderNetworkMetrics(const StreamNetworkMetrics::DecoderMetricsSample& sample);
+
     void flushWindowEvents();
 
     void setShouldExit(bool quitHostApp = false);
@@ -170,8 +218,13 @@ public:
     bool isStreamingWindowFullscreen() const;
     bool usesQtWaylandStreamWindow() const;
     void minimizeStreamingWindow();
+    void onNativeStreamWindowPosChanged();
 
 signals:
+    void initializing();
+    void initializationFailed();
+    void desktopHostBusy(const QString& detail);
+
     void stageStarting(QString stage);
 
     void stageFailed(QString stage, int errorCode, QString failingPorts);
@@ -188,8 +241,11 @@ signals:
     void readyForDeletion();
 
     void launchWarningsChanged();
+    void keepMainWindowVisibleChanged();
+    void reconnectRequested(QString hostUuid, QString displayName, QVariant useVdd);
 
 private:
+    bool initializeInternal(QQuickWindow* qtWindow);
     struct WaylandWindowSnapshot
     {
         QSize size;
@@ -208,6 +264,8 @@ private:
     // Attempt to silently re-establish a streaming session after an
     // unexpected network interruption. Returns true if streaming resumed.
     bool tryReconnect();
+    bool allowsConnectionForPowerIntent() const;
+    void completePowerDisconnects();
 
     void handleSdlUserEvent(const SDL_UserEvent& event);
 
@@ -243,16 +301,50 @@ private:
     void toggleQtOverlayMenu();
     bool isStreamingWindowVisible() const;
     bool isStreamingWindowFocused() const;
+    bool isStreamWindowReadyForCapture() const;
     bool isStreamingWindowMinimized() const;
     void syncQtOverlayWindowsWithSdlWindowState();
     QRect qtOverlayParentGeometry() const;
     QPoint qtOverlayPositionForSdlPoint(int x, int y) const;
+    StreamViewportGeometry::StreamPresentationMode currentPresentationMode() const;
+    qreal currentWindowDpiScale() const;
+    bool isWindowedControlBarEnabled() const;
+    StreamViewportGeometry::ViewportLayout currentViewportLayout() const;
+    int currentTopViewportInsetPx() const;
+    void syncViewportGeometry();
+    void attachOverlayOwnersToStreamWindow();
+    void syncInputControllerFromHandler();
+    void applyOverlayInputPlan(const StreamOverlayInput::InputActionPlan& plan,
+                               std::optional<QPoint> menuAnchor = std::nullopt);
+    bool isFocusWithinSessionWindowGroup() const;
+    void consumeWindowRaiseRequest();
+#ifdef Q_OS_WIN32
+    StreamOverlayInput::WindowFocusFacts observeWindowReturn(Uint32* flags = nullptr,
+                                                              bool* iconic = nullptr) const;
+    void beginWindowMinimizeReturn();
+    void reconcileWindowReturn(Uint8 event = 0, bool forceSample = false);
+    void endWindowReturn(bool allowLocalClick);
+#endif
+    void installWindowsStreamChrome();
+    void removeWindowsStreamChrome();
+    void refreshWindowsStreamChromeFrame();
+    void toggleStreamWindowMaximized();
+    void beginStreamWindowCaptionDrag();
 #ifdef HAS_QT_SDL_WAYLAND_BRIDGE
     void syncWaylandSdlWindowState();
 #endif
     void dispatchQtMenuAction(OverlayMenuPanel::MenuAction action);
+    void dispatchLocalMenuAction(OverlayMenuPanel::LocalAction action);
+    void applyMenuPreferenceChange(const QString& key, const QVariant& value, const QString& label);
+    void handleMenuReconnectDecision(bool confirmed);
+    void pushSessionMenuStateToPanel();
     void requestRuntimeBitrateChange(int bitrateKbps);
-    void startRuntimeBitrateWorker();
+    void startRuntimeBitrateWorker(const StreamRuntime::BitrateDispatchPlan& dispatchPlan);
+    void syncSunshineAbrCeilingAsync(int bitrateKbps, uint64_t generation);
+    bool isCompactNetworkOverlayVisible() const;
+    void refreshNetworkMetrics(bool forceSample = false);
+    QRect compactNetworkOverlayVideoLogicalRect(const QRect& parentLogicalRect) const;
+    void updateEffectiveAudioMute();
     void showStreamingToast(const QString& message, int durationMs = 2000);
     bool supportsSunshineCursorShortcut() const;
     void processQtOverlayEvents();
@@ -294,7 +386,8 @@ private:
                               int videoFormat, int width, int height, int frameRate,
                               bool enableVsync, bool enableFramePacing, bool enableVideoEnhancement,
                               bool ignoreAspectRatio, bool testOnly, IVideoDecoder*& chosenDecoder,
-                              int hdrMode = 0, bool forcePullDecoder = false);
+                              int hdrMode = 0, bool forcePullDecoder = false,
+                              int topViewportInsetPx = 0);
 
     static
     void clStageStarting(int stage);
@@ -391,6 +484,13 @@ private:
     DECODER_RENDERER_CALLBACKS m_VideoCallbacks;
     AUDIO_RENDERER_CALLBACKS m_AudioCallbacks;
     NvComputer* m_Computer;
+    const QString m_HostUuid;
+    const quint64 m_PowerGeneration = 0;
+    std::atomic_bool m_PowerDisconnectRequested { false };
+    QList<PowerDisconnectIntent::Completion> m_PowerDisconnectCompletions;
+    bool m_ConnectionReleased = true; // GUI thread, through deferred cleanup
+    std::unique_ptr<NvComputer> m_DesktopComputer;
+    std::function<bool(NvComputer&)> m_RevalidateDesktopHost;
     NvApp m_App;
     QString m_LaunchDisplayName;
     QString m_ClientDisplayName;
@@ -400,6 +500,8 @@ private:
     SDL_mutex* m_DecoderLock;
     bool m_AudioDisabled;
     bool m_AudioMuted;
+    bool m_UserAudioMuted = false;
+    bool m_FocusLossAudioMuted = false;
     Uint32 m_FullScreenFlag;
     QQuickWindow* m_QtWindow;
     QWindow* m_WaylandStreamWindow;
@@ -411,6 +513,7 @@ private:
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;
     bool m_ShouldExit;
+    bool m_KeepMainWindowVisible = false;
 
     // Graceful reconnect state
     bool m_ConnectionInterrupted;        // set by clConnectionTerminated for recoverable errors
@@ -458,7 +561,32 @@ private:
     std::atomic_bool m_RuntimeBitrateInFlight { false };
     OverlayMenuPanel* m_MenuPanel; // Qt-based overlay menu window
     OverlayMenuButton* m_MenuButton = nullptr; // Qt-based floating menu button
+    StreamControlBarWindow* m_ControlBar = nullptr; // Windowed mode 40 dp top control bar
+    StreamNetworkOverlayWindow* m_NetworkOverlay = nullptr; // Compact bottom-right network stats overlay
     OverlayToast* m_Toast;           // Qt-based toast notification
+    StreamOverlayInput::StreamOverlayInputController m_OverlayInputController;
+    StreamOverlayInput::WindowRaiseMailbox m_WindowRaiseMailbox;
+#ifdef Q_OS_WIN32
+    StreamOverlayInput::WindowReturnSettle m_WindowReturnSettle;
+    bool m_WindowReturnViaGui = false;
+    bool m_WindowReturnSawExactFocus = false;
+    uint64_t m_WindowReturnReceived[3] = {};
+    uint64_t m_WindowReturnSubmitted[3] = {};
+#endif
+    StreamRuntime::RuntimeBitrateCoordinator m_BitrateCoordinator;
+    StreamRuntime::ReconnectPreferenceCoordinator m_ReconnectCoordinator;
+    StreamNetworkMetrics::Tracker m_NetworkStatsTracker;
+    StreamNetworkMetrics::CompactNetworkCadence m_CompactNetworkCadence;
+    std::atomic_bool m_CompactNetworkOverlayVisible { true };
+    std::atomic<uint64_t> m_MetricsSessionGeneration { 1 };
+    QString m_PendingReconnectDisplayTarget;
+    bool m_PendingReconnectOnFinish = false;
+    uint64_t m_ActiveMenuGeneration = 0;
+    int m_LastTopViewportInsetPx = 0;
+#ifdef Q_OS_WIN32
+    void* m_WindowsChromeHwnd = nullptr;
+    bool m_WindowsChromeInstalled = false;
+#endif
 #ifdef Q_OS_DARWIN
     std::unique_ptr<MacNotchSpace> m_MacNotchSpace;
     std::unique_ptr<MacQtEventPumpInputGuard> m_MacQtEventPumpInputGuard;
@@ -496,6 +624,7 @@ private:
 
     static CONNECTION_LISTENER_CALLBACKS k_ConnCallbacks;
     static Session* s_ActiveSession;
+    static QPointer<Session> s_StartingOrActiveSession;
     static QSemaphore s_ActiveSessionSemaphore;
 #ifndef STEAM_LINK
     MicStream* m_MicStream;

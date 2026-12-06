@@ -1,4 +1,5 @@
 #include "sdlvid.h"
+#include "streaming/video/streamviewportgeometry.h"
 
 #include "streaming/session.h"
 #include "streaming/streamutils.h"
@@ -135,6 +136,7 @@ bool SdlRenderer::initialize(PDECODER_PARAMETERS params)
     Uint32 rendererFlags = SDL_RENDERER_ACCELERATED;
 
     m_VideoFormat = params->videoFormat;
+    m_TopViewportInsetPx.store(qMax(0, params->topViewportInsetPx), std::memory_order_relaxed);
     m_SwFrameMapper.setVideoFormat(m_VideoFormat);
 
     if (params->videoFormat & VIDEO_FORMAT_MASK_10BIT) {
@@ -565,18 +567,24 @@ ReadbackRetry:
 
     SDL_RenderClear(m_Renderer);
 
-    // Calculate the video region size, scaling to fill the output size while
-    // preserving the aspect ratio of the video stream.
-    SDL_Rect src, dst;
-    src.x = src.y = 0;
-    src.w = frame->width;
-    src.h = frame->height;
-    dst.x = dst.y = 0;
-    SDL_GetRendererOutputSize(m_Renderer, &dst.w, &dst.h);
-    StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+    // Calculate the video region size below any top control bar, scaling to
+    // fill the available output sub-rectangle while preserving aspect ratio.
+    {
+        int outputW = 0, outputH = 0;
+        SDL_GetRendererOutputSize(m_Renderer, &outputW, &outputH);
+        const auto layout = StreamViewportGeometry::computeWithExplicitTopInset(
+            outputW, outputH, frame->width, frame->height,
+            m_TopViewportInsetPx.load(std::memory_order_relaxed), false);
+        SDL_Rect dst = {
+            layout.videoRect.x(),
+            layout.videoRect.y(),
+            layout.videoRect.width(),
+            layout.videoRect.height()
+        };
 
-    // Ensure the viewport is set to the desired video region
-    SDL_RenderSetViewport(m_Renderer, &dst);
+        // Ensure the viewport is set to the desired video region
+        SDL_RenderSetViewport(m_Renderer, &dst);
+    }
 
     // Draw the video content itself
     SDL_RenderCopy(m_Renderer, m_Texture, nullptr, nullptr);
@@ -637,7 +645,12 @@ bool SdlRenderer::testRenderFrame(AVFrame* frame)
 
 bool SdlRenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info)
 {
-    // We can transparently handle size and display changes
+    if (info->stateChangeFlags & WINDOW_STATE_CHANGE_INSET) {
+        m_TopViewportInsetPx.store(qMax(0, info->topViewportInsetPx), std::memory_order_relaxed);
+        info->stateChangeFlags &= ~WINDOW_STATE_CHANGE_INSET;
+    }
+
+    // We can transparently handle size, display, and top-inset changes
     return !(info->stateChangeFlags & ~(WINDOW_STATE_CHANGE_SIZE | WINDOW_STATE_CHANGE_DISPLAY));
 }
 

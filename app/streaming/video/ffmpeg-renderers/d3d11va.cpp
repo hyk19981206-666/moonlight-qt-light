@@ -2,6 +2,7 @@
 #include <initguid.h>
 
 #include "d3d11va.h"
+#include "streaming/video/streamviewportgeometry.h"
 #include "dxutil.h"
 #include "videotexturesampling.h"
 #include "path.h"
@@ -530,27 +531,18 @@ bool D3D11VARenderer::initialize(PDECODER_PARAMETERS params)
 
     // Use the current window size as the swapchain size
     SDL_GetWindowSize(params->window, (int*)&m_DisplayWidth, (int*)&m_DisplayHeight);
+    m_TopViewportInsetPx = qMax(0, params->topViewportInsetPx);
 
-    // Calculate output texture dimensions for aspect-ratio-aware VE
-    m_OutputTexture.width = m_DisplayWidth;
-    m_OutputTexture.height = m_DisplayHeight;
-    m_OutputTexture.left = 0;
-    m_OutputTexture.top = 0;
-
-    float ratioWidth = static_cast<float>(m_DisplayWidth) / static_cast<float>(m_DecoderParams.width);
-    float ratioHeight = static_cast<float>(m_DisplayHeight) / static_cast<float>(m_DecoderParams.height);
-
-    if (ratioHeight < ratioWidth) {
-        m_OutputTexture.width = static_cast<int>(std::floor(m_DecoderParams.width * ratioHeight));
-        m_OutputTexture.width = m_OutputTexture.width & ~1;
-        m_OutputTexture.left = static_cast<int>(std::floor(abs(m_DisplayWidth - m_OutputTexture.width) / 2));
-        m_OutputTexture.left = m_OutputTexture.left & ~1;
-    } else if (ratioWidth < ratioHeight) {
-        m_OutputTexture.height = static_cast<int>(std::floor(m_DecoderParams.height * ratioWidth));
-        m_OutputTexture.height = m_OutputTexture.height & ~1;
-        m_OutputTexture.top = static_cast<int>(std::floor(abs(m_DisplayHeight - m_OutputTexture.height) / 2));
-        m_OutputTexture.top = m_OutputTexture.top & ~1;
-    }
+    // Calculate output texture dimensions for aspect-ratio-aware VE using the
+    // unified video sub-rectangle below any active top control bar.
+    const auto initialLayout = StreamViewportGeometry::computeWithExplicitTopInset(
+        m_DisplayWidth, m_DisplayHeight,
+        m_DecoderParams.width, m_DecoderParams.height,
+        m_TopViewportInsetPx, false);
+    m_OutputTexture.width = qMax(2, initialLayout.videoRect.width() & ~1);
+    m_OutputTexture.height = qMax(2, initialLayout.videoRect.height() & ~1);
+    m_OutputTexture.left = initialLayout.videoRect.x() & ~1;
+    m_OutputTexture.top = initialLayout.videoRect.y() & ~1;
 
     hr = CreateDXGIFactory2(
         m_DebugLayer ? DXGI_CREATE_FACTORY_DEBUG : 0,
@@ -1008,19 +1000,15 @@ void D3D11VARenderer::renderOverlay(Overlay::OverlayType type)
 void D3D11VARenderer::bindVideoVertexBuffer(bool frameChanged, AVFrame* frame)
 {
     if (frameChanged || !m_VideoVertexBuffer) {
-        // Scale video to the window size while preserving aspect ratio
-        SDL_Rect src, dst;
-        src.x = src.y = 0;
-        src.w = frame->width;
-        src.h = frame->height;
-        dst.x = dst.y = 0;
-        dst.w = m_DisplayWidth;
-        dst.h = m_DisplayHeight;
-        StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
-
-        // Convert screen space to normalized device coordinates
-        SDL_FRect renderRect;
-        StreamUtils::screenSpaceToNormalizedDeviceCoords(&dst, &renderRect, m_DisplayWidth, m_DisplayHeight);
+        // Compute video destination rect inside the area below any top control bar,
+        // then map top-down screen space into D3D11 bottom-up NDC.
+        const auto layout = StreamViewportGeometry::computeWithExplicitTopInset(
+            m_DisplayWidth, m_DisplayHeight,
+            frame->width, frame->height,
+            m_TopViewportInsetPx, false);
+        const auto ndc = StreamViewportGeometry::videoRectToD3D11Ndc(
+            layout.videoRect, m_DisplayWidth, m_DisplayHeight);
+        SDL_FRect renderRect = { ndc.x, ndc.y, ndc.w, ndc.h };
 
         auto framesContext = (AVHWFramesContext*)frame->hw_frames_ctx->data;
         const auto sampling = VideoTextureSampling::calculate(
@@ -1362,9 +1350,9 @@ bool D3D11VARenderer::createOverlayVertexBuffer(Overlay::OverlayType type, int w
         renderRect.y = 0;
     }
     else if (type == Overlay::OverlayDebug) {
-        // Top center
+        // Top center below any reserved top control bar
         renderRect.x = (m_DisplayWidth - width) / 2; // 用整数除法把 overlay quad 对齐到整像素，避免半像素位置导致 bilinear blur
-        renderRect.y = m_DisplayHeight - height;
+        renderRect.y = qMax(0, m_DisplayHeight - m_TopViewportInsetPx - height);
     }
 
     renderRect.w = width;
@@ -1491,6 +1479,28 @@ bool D3D11VARenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO stateInfo)
 
         // We've handled this state change
         stateInfo->stateChangeFlags &= ~WINDOW_STATE_CHANGE_SIZE;
+    }
+
+    if (stateInfo->stateChangeFlags & WINDOW_STATE_CHANGE_INSET) {
+        lockContext(this);
+        const int nextInset = qMax(0, stateInfo->topViewportInsetPx);
+        if (m_TopViewportInsetPx != nextInset) {
+            m_TopViewportInsetPx = nextInset;
+            m_VideoVertexBuffer.Reset();
+
+            SDL_AtomicLock(&m_OverlayLock);
+            for (size_t i = 0; i < m_OverlayVertexBuffers.size(); i++) {
+                if (!m_OverlayTextures[i]) {
+                    continue;
+                }
+                D3D11_TEXTURE2D_DESC textureDesc;
+                m_OverlayTextures[i]->GetDesc(&textureDesc);
+                createOverlayVertexBuffer((Overlay::OverlayType)i, textureDesc.Width, textureDesc.Height, m_OverlayVertexBuffers[i]);
+            }
+            SDL_AtomicUnlock(&m_OverlayLock);
+        }
+        unlockContext(this);
+        stateInfo->stateChangeFlags &= ~WINDOW_STATE_CHANGE_INSET;
     }
 
     // Check if we've handled all state changes

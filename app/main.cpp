@@ -86,6 +86,11 @@ static QString getStartupApplicationDir(const char* argv0)
 #include "utils.h"
 #include "gui/computermodel.h"
 #include "gui/appmodel.h"
+#include "gui/desktoplaunchbackend.h"
+#include "gui/desktoplaunchcontroller.h"
+#include "gui/devicetoolbarorderstore.h"
+#include "gui/filetransfercontroller.h"
+#include "gui/hostpowercontroller.h"
 #include "backend/autoupdatechecker.h"
 #include "backend/computermanager.h"
 #include "backend/systemproperties.h"
@@ -1354,7 +1359,9 @@ int main(int argc, char *argv[])
     qmlRegisterType<ComputerModel>("ComputerModel", 1, 0, "ComputerModel");
     qmlRegisterType<AppModel>("AppModel", 1, 0, "AppModel");
     qmlRegisterUncreatableType<Session>("Session", 1, 0, "Session", "Session cannot be created from QML");
-    qmlRegisterSingletonType<ComputerManager>("ComputerManager", 1, 0,
+    qmlRegisterUncreatableType<HostPowerController>("HostPowerController", 1, 0, "HostPowerController",
+                                                    "HostPowerController is provided by the application context");
+    const int computerManagerType = qmlRegisterSingletonType<ComputerManager>("ComputerManager", 1, 0,
                                               "ComputerManager",
                                               [](QQmlEngine* qmlEngine, QJSEngine*) -> QObject* {
                                                   return new ComputerManager(StreamingPreferences::get(qmlEngine));
@@ -1415,46 +1422,36 @@ int main(int argc, char *argv[])
     // dark Material setup when the style is not actually available.
     if (styleQmlAvailable(QStringLiteral("FluentWinUI3"))) {
         QQuickStyle::setStyle("FluentWinUI3");
-        QGuiApplication::styleHints()->setColorScheme(Qt::ColorScheme::Dark);
+        QGuiApplication::styleHints()->setColorScheme(Qt::ColorScheme::Light);
 
-        // Unlike the Material style, FluentWinUI3 takes all of its colors from the
-        // application palette: ApplicationWindow is literally "color: palette.window",
-        // and the checked color of check boxes, switches, sliders and progress bars
-        // comes from palette.accent. setColorScheme() above only swaps the style's own
-        // assets; on macOS the palette still follows the system appearance, so under a
-        // light system theme every page we haven't restyled ourselves (the connection
-        // spinner, the legacy settings groups) renders as white-on-white.
-        //
-        // Force a dark palette built from the alkaidlab.com design variables so the
-        // whole app is consistent regardless of the system appearance.
         {
-            const QColor background(0x0F, 0x17, 0x2A); // --background-darker
-            const QColor surface(0x1E, 0x29, 0x3B);    // --background-dark
-            const QColor border(0x33, 0x41, 0x55);     // --border-dark
-            const QColor text(0xF1, 0xF5, 0xF9);
-            const QColor textMuted(0x94, 0xA3, 0xB8); // --text-muted
-            const QColor accent(0x39, 0xC5, 0xBB);    // --primary-color
+            const QColor background(0xF7, 0xFB, 0xFE); // #F7FBFE
+            const QColor surface(0xFF, 0xFF, 0xFF);    // #FFFFFF
+            const QColor border(0xD5, 0xD9, 0xDF);     // #D5D9DF
+            const QColor text(0x19, 0x1A, 0x1C);       // #191A1C
+            const QColor textMuted(0x8A, 0x90, 0x99);  // #8A9099
+            const QColor accent(0x3B, 0x7E, 0xEF);     // #3B7EEF
 
             QPalette palette;
             palette.setColor(QPalette::Window, background);
             palette.setColor(QPalette::WindowText, text);
             palette.setColor(QPalette::Base, surface);
-            palette.setColor(QPalette::AlternateBase, border);
+            palette.setColor(QPalette::AlternateBase, QColor(0xF0, 0xF5, 0xF8));
             palette.setColor(QPalette::Text, text);
             palette.setColor(QPalette::Button, surface);
             palette.setColor(QPalette::ButtonText, text);
-            palette.setColor(QPalette::BrightText, text);
+            palette.setColor(QPalette::BrightText, QColor(0xFF, 0xFF, 0xFF));
             palette.setColor(QPalette::ToolTipBase, surface);
             palette.setColor(QPalette::ToolTipText, text);
             palette.setColor(QPalette::PlaceholderText, textMuted);
             palette.setColor(QPalette::Mid, border);
-            palette.setColor(QPalette::Dark, background);
-            palette.setColor(QPalette::Light, border);
-            palette.setColor(QPalette::Midlight, border);
-            palette.setColor(QPalette::Shadow, background);
+            palette.setColor(QPalette::Dark, border);
+            palette.setColor(QPalette::Light, surface);
+            palette.setColor(QPalette::Midlight, QColor(0xF1, 0xF5, 0xF9));
+            palette.setColor(QPalette::Shadow, QColor(0xE5, 0xE5, 0xE5));
             palette.setColor(QPalette::Accent, accent);
             palette.setColor(QPalette::Highlight, accent);
-            palette.setColor(QPalette::HighlightedText, background);
+            palette.setColor(QPalette::HighlightedText, QColor(0xFF, 0xFF, 0xFF));
             palette.setColor(QPalette::Link, accent);
             palette.setColor(QPalette::LinkVisited, accent);
 
@@ -1614,6 +1611,41 @@ int main(int argc, char *argv[])
 #endif
 
     if (hasGUI) {
+        if (commandLineParserResult == GlobalCommandLineParser::NormalStartRequested) {
+            auto* manager = engine.singletonInstance<ComputerManager*>(computerManagerType);
+            auto* launchController = createDesktopLaunchController(manager, &engine);
+            engine.rootContext()->setContextProperty("desktopLaunchController", launchController);
+
+            auto* toolOrderStore = new DeviceToolbarOrderStore(&engine);
+            engine.rootContext()->setContextProperty("deviceToolOrderStore", toolOrderStore);
+
+            auto* powerController = new HostPowerController(manager, nullptr, &engine);
+            QPointer<DesktopLaunchController> launchGuard(launchController);
+            launchController->setPowerSessionDisconnectHandler(
+                [](QObject* target, const PowerDisconnectIntent::DisconnectRequest& request,
+                   PowerDisconnectIntent::Completion completion) {
+                    if (auto* session = qobject_cast<Session*>(target)) {
+                        session->requestDisconnect(request, std::move(completion));
+                    } else {
+                        completion(false);
+                    }
+                });
+            powerController->setPreparePowerDisconnectCallback(
+                [launchGuard](const PowerDisconnectIntent::DisconnectRequest& request,
+                              PowerDisconnectIntent::Completion completion) {
+                    if (launchGuard) {
+                        launchGuard->preparePowerDisconnect(request, std::move(completion));
+                    } else {
+                        completion(false);
+                    }
+                });
+            QObject::connect(&app, &QCoreApplication::aboutToQuit, powerController, &HostPowerController::cancelCurrent);
+            engine.rootContext()->setContextProperty("hostPowerController", powerController);
+
+            auto* transferController = new FileTransferController(manager, &engine);
+            QObject::connect(&app, &QCoreApplication::aboutToQuit, transferController, &FileTransferController::shutdownWorkers);
+            engine.rootContext()->setContextProperty("fileTransferController", transferController);
+        }
         engine.rootContext()->setContextProperty("initialView", initialView);
         engine.rootContext()->setContextProperty("runConfigChecks", commandLineParserResult == GlobalCommandLineParser::NormalStartRequested);
 

@@ -123,6 +123,7 @@ private:
     DXGI_FORMAT m_TextureFormat;
     int m_DisplayWidth;
     int m_DisplayHeight;
+    int m_TopViewportInsetPx = 0;
     int m_OutputIndex;
     AVColorTransferCharacteristic m_LastColorTrc;
     int m_LastColorSpace;

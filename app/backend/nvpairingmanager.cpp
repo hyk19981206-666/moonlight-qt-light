@@ -231,9 +231,16 @@ NvPairingManager::saltPin(const QByteArray& salt, QString pin)
 }
 
 NvPairingManager::PairState
-NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverCert)
+NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverCert, DesktopRequest* desktop)
 {
-    int serverMajorVersion = NvHTTP::parseQuad(appVersion).at(0);
+    const auto version = NvHTTP::parseQuad(appVersion);
+    if (version.isEmpty()) {
+        return PairState::FAILED;
+    }
+    if (desktop) {
+        m_Http.setCancelFlag(desktop->cancelled);
+    }
+    int serverMajorVersion = version.first();
     qInfo() << "Pairing with server generation:" << serverMajorVersion;
 
     QCryptographicHash::Algorithm hashAlgo;
@@ -261,7 +268,7 @@ NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverC
                                                     "pair",
                                                     "devicename=roth&updateState=1&phrase=getservercert&salt=" +
                                                     salt.toHex() + "&clientcert=" + IdentityManager::get()->getCertificate().toHex(),
-                                                    0);
+                                                    desktop ? desktop->pinTimeoutMs : 0);
     verifyPairingStage(getCert, "pair stage 1 getservercert");
     if (NvHTTP::getXmlString(getCert, "paired") != "1")
     {
@@ -273,11 +280,17 @@ NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverC
     QByteArray serverCertStr = NvHTTP::getXmlStringFromHex(getCert, "plaincert");
     if (serverCertStr.isEmpty()) {
         qCritical() << "Server likely already pairing";
-        m_Http.openConnectionToString(m_Http.m_BaseUrlHttp, "unpair", nullptr, REQUEST_TIMEOUT_MS);
+        if (!desktop) {
+            m_Http.openConnectionToString(m_Http.m_BaseUrlHttp, "unpair", nullptr, REQUEST_TIMEOUT_MS);
+        }
         return PairState::ALREADY_IN_PROGRESS;
     }
 
     QSslCertificate unverifiedServerCert = QSslCertificate(serverCertStr);
+    if (desktop && (unverifiedServerCert.isNull() ||
+                    (!serverCert.isNull() && unverifiedServerCert != serverCert))) {
+        return PairState::CERTIFICATE_MISMATCH;
+    }
     if (unverifiedServerCert.isNull()) {
         Q_ASSERT(!unverifiedServerCert.isNull());
 
@@ -288,7 +301,9 @@ NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverC
 
     // Extract and save pairname if available
     QString pairname = NvHTTP::getXmlString(getCert, "pairname");
-    if (!pairname.isEmpty()) {
+    if (desktop) {
+        desktop->pairName = pairname;
+    } else if (!pairname.isEmpty()) {
         NvComputer::savePairname(m_Computer->uuid, pairname);
         qInfo() << "Saved pairname" << pairname << "for host" << m_Computer->uuid;
     }
@@ -358,6 +373,9 @@ NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverC
                          serverCertStr))
     {
         qCritical() << "MITM detected";
+        if (desktop) {
+            return PairState::CERTIFICATE_MISMATCH;
+        }
         m_Http.openConnectionToString(m_Http.m_BaseUrlHttp, "unpair", nullptr, REQUEST_TIMEOUT_MS);
         return PairState::FAILED;
     }

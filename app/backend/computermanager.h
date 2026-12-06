@@ -7,18 +7,44 @@
 #include <qmdnsengine/server.h>
 #include <qmdnsengine/cache.h>
 #include <qmdnsengine/browser.h>
+#include <qmdnsengine/dns.h>
+#include <qmdnsengine/message.h>
+#include <qmdnsengine/record.h>
 #include <qmdnsengine/service.h>
 #include <qmdnsengine/resolver.h>
 
 #include <QThread>
+#include <QThreadPool>
 #include <QReadWriteLock>
+#include <QHash>
 #include <QSettings>
+#include <QSet>
 #include <QRunnable>
 #include <QTimer>
 #include <QMutex>
 #include <QWaitCondition>
+#include <functional>
+#include <memory>
+#include <atomic>
+#include <algorithm>
 
 class ComputerManager;
+
+class LocalHostAddresses
+{
+public:
+    static LocalHostAddresses snapshot();
+    void add(QHostAddress address, int interfaceIndex, const QString& interfaceName, const QByteArray& mac = {});
+    bool contains(const QString& address) const;
+    bool matchesAdapter(const QString& address, const QByteArray& mac) const;
+    static QHostAddress normalize(QHostAddress address);
+
+private:
+    QString key(QHostAddress address) const;
+    QHash<QString, QString> m_Scopes;
+    QSet<QString> m_Addresses;
+    QMultiHash<QString, QByteArray> m_AdapterMacs;
+};
 
 class DelayedFlushThread : public QThread
 {
@@ -90,7 +116,12 @@ private slots:
 
     void handleResolvedAddress(const QHostAddress& address)
     {
-        m_Addresses.push_back(address);
+        const auto duplicate = std::any_of(m_Addresses.cbegin(), m_Addresses.cend(), [&](const QHostAddress& existing) {
+            return existing == address && existing.scopeId() == address.scopeId();
+        });
+        if (!duplicate) {
+            m_Addresses.push_back(address);
+        }
     }
 
 signals:
@@ -102,6 +133,7 @@ private:
         // Delete our resolver, so we're guaranteed that nothing is referencing m_Server.
         delete m_Resolver;
         m_Resolver = nullptr;
+        disconnect(m_ScopedAddressConnection);
 
         // Now delete our strong reference that we held on behalf of m_Resolver.
         // The server may be destroyed after we make this call.
@@ -122,6 +154,23 @@ private:
         m_Resolver = new QMdnsEngine::Resolver(m_Server.data(), m_Hostname);
         connect(m_Resolver, &QMdnsEngine::Resolver::resolved,
                 this, &MdnsPendingComputer::handleResolvedAddress);
+        // DNS AAAA records do not carry a scope. Keep the receiving scope
+        // from IPv6 mDNS replies before comparing or connecting to link-local IPs.
+        m_ScopedAddressConnection = connect(m_Server.data(), &QMdnsEngine::Server::messageReceived,
+                                           this, [this](const QMdnsEngine::Message& message) {
+            const auto scope = message.address().scopeId();
+            if (!message.isResponse() || scope.isEmpty()) {
+                return;
+            }
+            for (const auto& record : message.records()) {
+                auto address = record.address();
+                if (record.name() == m_Hostname && record.type() == QMdnsEngine::AAAA &&
+                        address.isInSubnet(QHostAddress(QStringLiteral("fe80::")), 10)) {
+                    address.setScopeId(scope);
+                    handleResolvedAddress(address);
+                }
+            }
+        });
         QTimer::singleShot(2000, this, &MdnsPendingComputer::handleResolvedTimeout);
     }
 
@@ -130,6 +179,7 @@ private:
     QWeakPointer<QMdnsEngine::Server> m_ServerWeak;
     QSharedPointer<QMdnsEngine::Server> m_Server;
     QMdnsEngine::Resolver* m_Resolver;
+    QMetaObject::Connection m_ScopedAddressConnection;
     QVector<QHostAddress> m_Addresses;
     int m_Retries = 10;
 };
@@ -214,7 +264,10 @@ class ComputerManager : public QObject
     friend class DeferredHostDeletionTask;
     friend class PendingAddTask;
     friend class PendingPairingTask;
+    friend class PendingQuitTask;
     friend class DelayedFlushThread;
+    friend class PcMonitorThread;
+    friend class SelfHostTest;
 
 public:
     explicit ComputerManager(StreamingPreferences* prefs);
@@ -234,8 +287,14 @@ public:
     void pairHost(NvComputer* computer, QString pin);
 
     void quitRunningApp(NvComputer* computer);
+    void wakeHost(NvComputer* computer);
 
     QVector<NvComputer*> getComputers();
+    // For synchronous use on the manager's thread. Workers use visitDesktopHost().
+    NvComputer* getComputerByUuid(const QString& uuid);
+    // The visitor runs under the host map lock and must not retain the reference.
+    bool visitDesktopHost(const QString& uuid, const std::function<void(NvComputer&)>& visitor);
+    bool saveDesktopPairing(const NvComputer& expected, const QSslCertificate& certificate, const QString& pairName);
 
     // computer is deleted inside this call
     void deleteHost(NvComputer* computer);
@@ -246,6 +305,7 @@ public:
 
 signals:
     void computerStateChanged(NvComputer* computer);
+    void hostRemovalStarted();
 
     void pairingCompleted(NvComputer* computer, QString error);
 
@@ -261,18 +321,36 @@ private slots:
     void handleMdnsServiceResolved(MdnsPendingComputer* computer, QVector<QHostAddress>& addresses);
 
 private:
+    explicit ComputerManager(StreamingPreferences* prefs, std::function<LocalHostAddresses()> addressSource);
+    void refreshLocalAddresses();
+    void rebuildVisibleHosts();
+    bool hideLocalHost(NvComputer* computer);
+    bool completeAdd(NvComputer& computer);
+    void queueAdd(QVector<NvAddress> addresses, bool mdns, QString name, NvAddress ipv6Address);
+    bool acceptPoll(const QString& uuid, quint64 instance, const NvComputer& state, bool direct, bool& changed);
+    void handlePolledStateChanged(const QString& uuid, quint64 instance);
+    std::unique_ptr<NvComputer> snapshotHost(const QString& uuid, quint64 instance);
+
     void saveHosts();
 
     void saveHost(NvComputer* computer);
 
-    QHostAddress getBestGlobalAddressV6(QVector<QHostAddress>& addresses);
+    QHostAddress getBestGlobalAddressV6(const QVector<QHostAddress>& addresses);
 
     void startPollingComputer(NvComputer* computer);
 
     StreamingPreferences* m_Prefs;
+    const std::function<LocalHostAddresses()> m_AddressSource;
+    LocalHostAddresses m_LocalAddresses;
+    QTimer m_LocalAddressRefresh;
+    QSet<QString> m_SelfHostUuids;
+    QThreadPool m_HostTasks;
+    std::atomic_bool m_ShuttingDown{false};
     int m_PollingRef;
     QReadWriteLock m_Lock;
     QMap<QString, NvComputer*> m_KnownHosts;
+    QVector<NvComputer*> m_VisibleHosts;
+    QSet<NvComputer*> m_RemovingHosts;
     QMap<QString, ComputerPollingEntry*> m_PollEntries;
     QHash<QString, NvComputer> m_LastSerializedHosts; // Protected by m_DelayedFlushMutex
     QSharedPointer<QMdnsEngine::Server> m_MdnsServer;

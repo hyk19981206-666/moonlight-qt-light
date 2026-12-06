@@ -1,6 +1,7 @@
 #include "pipwbackground.h"
 
 #include <QFile>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -14,6 +15,30 @@
 
 namespace {
 constexpr qint64 MaxBytes = 20 * 1024 * 1024;
+
+class WallpaperProxyFactory : public QNetworkProxyFactory
+{
+public:
+    explicit WallpaperProxyFactory(const WallpaperNetwork &network)
+        : m_systemProxies(network.systemProxies) {}
+
+    QList<QNetworkProxy> queryProxy(const QNetworkProxyQuery &query) override
+    {
+        const QString host = query.url().host().isEmpty() ? query.peerHostName()
+                                                         : query.url().host();
+        if (host.compare("localhost", Qt::CaseInsensitive) == 0 ||
+            QHostAddress(host).isLoopback())
+            return { QNetworkProxy(QNetworkProxy::NoProxy) };
+
+        const auto proxies = m_systemProxies ? m_systemProxies(query) : systemProxyForQuery(query);
+        return proxies.isEmpty() ? QList<QNetworkProxy>{ QNetworkProxy(QNetworkProxy::NoProxy) }
+                                 : proxies;
+    }
+
+private:
+    decltype(WallpaperNetwork::systemProxies) m_systemProxies;
+};
+
 bool isRedirect(int status)
 {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
@@ -87,6 +112,22 @@ const PipwReviewIndex &PipwReviewIndex::bundled()
     return index;
 }
 
+const PipwReviewIndex &WallpaperNetwork::reviewIndex() const
+{
+    return review ? *review : PipwReviewIndex::bundled();
+}
+
+WallpaperNetworkAccess::WallpaperNetworkAccess(const WallpaperNetwork &network, QObject *parent)
+    : QNetworkAccessManager(parent), m_network(network)
+{
+    setProxyFactory(new WallpaperProxyFactory(network));
+}
+
+QNetworkReply *WallpaperNetworkAccess::get(const QNetworkRequest &request)
+{
+    return m_network.send ? m_network.send(request) : QNetworkAccessManager::get(request);
+}
+
 bool PipwUrlPolicy::handles(const QUrl &url)
 {
     return url.host().compare("img-api.pipw.top", Qt::CaseInsensitive) == 0;
@@ -129,19 +170,21 @@ QUrl PipwUrlPolicy::fallback(const QUrl &url, const QString &filename)
     return result;
 }
 
-PipwBackgroundDownloader::PipwBackgroundDownloader(QObject *parent)
-    : QObject(parent), m_manager(this)
+PipwBackgroundDownloader::PipwBackgroundDownloader(QObject *parent, const WallpaperNetwork &network)
+    : QObject(parent), m_network(network), m_manager(network, this)
 {
     m_timeout.setSingleShot(true);
     m_idleTimeout.setSingleShot(true);
     connect(&m_timeout, &QTimer::timeout, this, [this] {
         if (m_reply) {
+            m_readStage = "network";
             m_readError = tr("Background download timed out");
             m_reply->abort();
         }
     });
     connect(&m_idleTimeout, &QTimer::timeout, this, [this] {
         if (m_reply) {
+            m_readStage = "network";
             m_readError = tr("Background download timed out");
             m_reply->abort();
         }
@@ -171,11 +214,11 @@ void PipwBackgroundDownloader::start(const QUrl &api)
     m_template = QUrl();
     m_visited.clear();
     m_overall.start();
-    if (!PipwUrlPolicy::isApi(api) || !PipwReviewIndex::bundled().isValid()) {
+    if (!PipwUrlPolicy::isApi(api) || !m_network.reviewIndex().isValid()) {
         const quint64 generation = m_generation;
         QTimer::singleShot(0, this, [this, generation] {
             if (generation == m_generation)
-                completeFailure(
+                completeFailure("review",
                     tr("Unable to retrieve a background image. Please try again later."));
         });
         return;
@@ -188,17 +231,18 @@ void PipwBackgroundDownloader::request(const QUrl &url, bool api)
     const qint64 budget = api ? 7000 : 15000 - m_candidate.elapsed();
     const int remaining = static_cast<int>(qMin(budget, 30000 - m_overall.elapsed()));
     if (remaining <= 0) {
-        completeFailure(tr("Background download timed out"));
+        completeFailure("network", tr("Background download timed out"));
         return;
     }
     if (!api) {
         if (m_visited.contains(url.toString()) || m_visited.size() >= 3) {
-            reject(tr("Invalid Pipw redirect chain"));
+            reject("review", tr("Invalid Pipw redirect chain"));
             return;
         }
         m_visited.append(url.toString());
     }
     m_readError.clear();
+    m_readStage.clear();
     m_bytes.clear();
     m_digest.reset();
     QNetworkRequest request(url);
@@ -209,7 +253,7 @@ void PipwBackgroundDownloader::request(const QUrl &url, bool api)
     request.setRawHeader("Accept-Encoding", "identity");
     request.setRawHeader("User-Agent", "Moonlight-VPlus");
 #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
-    request.setTransferTimeout(5000);
+    request.setTransferTimeout(qMin(5000, m_network.transferTimeoutMs));
 #endif
     auto *reply = m_manager.get(request);
     m_reply = reply;
@@ -234,7 +278,7 @@ void PipwBackgroundDownloader::request(const QUrl &url, bool api)
     });
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, url, api] { finish(reply, url, api); });
-    m_timeout.start(remaining);
+    m_timeout.start(qMin(remaining, m_network.transferTimeoutMs));
 }
 
 void PipwBackgroundDownloader::consume(QNetworkReply *reply)
@@ -247,6 +291,7 @@ void PipwBackgroundDownloader::consume(QNetworkReply *reply)
     const QByteArray encoding = reply->rawHeader("Content-Encoding");
     if ((hasLength && length > MaxBytes) ||
         (!encoding.isEmpty() && encoding.toLower() != "identity")) {
+        m_readStage = "review";
         m_readError = tr("Invalid or oversized Pipw image");
         reply->abort();
         return;
@@ -254,6 +299,7 @@ void PipwBackgroundDownloader::consume(QNetworkReply *reply)
     while (reply->bytesAvailable() > 0) {
         const QByteArray chunk = reply->read(64 * 1024);
         if (m_bytes.size() + chunk.size() > MaxBytes) {
+            m_readStage = "review";
             m_readError = tr("Pipw image exceeds the 20 MiB limit");
             reply->abort();
             return;
@@ -278,12 +324,25 @@ void PipwBackgroundDownloader::finish(QNetworkReply *reply, const QUrl &url, boo
         consume(reply);
     m_reply.clear();
     reply->deleteLater();
-    if (!m_readError.isEmpty() || reply->error() != QNetworkReply::NoError) {
-        const QString error = m_readError.isEmpty() ? reply->errorString() : m_readError;
+    if (status >= 400 || !m_readError.isEmpty() || reply->error() != QNetworkReply::NoError) {
+        QString stage = m_readStage;
+        QString error = m_readError;
+        if (status >= 400) {
+            stage = "http";
+            error = tr("Background server returned HTTP %1").arg(status);
+        } else if (stage.isEmpty()) {
+            stage = "network";
+            const auto code = reply->error();
+            error = code == QNetworkReply::TimeoutError || code == QNetworkReply::OperationCanceledError
+                ? tr("Background download timed out")
+                : code == QNetworkReply::SslHandshakeFailedError
+                    ? tr("Unable to establish a secure connection to the background server")
+                    : tr("Unable to connect to the background server");
+        }
         if (api)
-            completeFailure(error);
+            completeFailure(stage, error);
         else
-            reject(error);
+            reject(stage, error);
         return;
     }
     if (isRedirect(status)) {
@@ -291,9 +350,9 @@ void PipwBackgroundDownloader::finish(QNetworkReply *reply, const QUrl &url, boo
         const QUrl target = location.isEmpty() ? QUrl() : url.resolved(location);
         if (!PipwUrlPolicy::isCandidate(target, m_phone)) {
             if (api)
-                completeFailure(tr("Invalid Pipw redirect"));
+                completeFailure("review", tr("Invalid Pipw redirect"));
             else
-                reject(tr("Invalid Pipw redirect"));
+                reject("review", tr("Invalid Pipw redirect"));
             return;
         }
         m_template = target;
@@ -304,29 +363,29 @@ void PipwBackgroundDownloader::finish(QNetworkReply *reply, const QUrl &url, boo
     }
     if (api || status != 200 || m_bytes.isEmpty()) {
         if (api)
-            completeFailure(tr("Pipw API did not return an image redirect"));
+            completeFailure("http", tr("Pipw API did not return an image redirect"));
         else
-            reject(tr("Pipw image is unavailable"));
+            reject(status == 200 ? "review" : "http", tr("Pipw image is unavailable"));
         return;
     }
     bool hasLength = false;
     const qint64 length =
         reply->header(QNetworkRequest::ContentLengthHeader).toLongLong(&hasLength);
     if ((hasLength && length != m_bytes.size()) ||
-        !PipwReviewIndex::bundled().accepts(m_digest.result(), m_phone)) {
-        reject(tr("This background image is unavailable. Please try another image."));
+        !m_network.reviewIndex().accepts(m_digest.result(), m_phone)) {
+        reject("review", tr("This background image is unavailable. Please try another image."));
         return;
     }
     emit ready(m_bytes);
     m_bytes.clear();
 }
 
-void PipwBackgroundDownloader::reject(const QString &message)
+void PipwBackgroundDownloader::reject(const QString &stage, const QString &message)
 {
     m_bytes.clear();
     if (!m_fallbackTried && !m_template.isEmpty() && m_overall.elapsed() < 30000) {
         m_fallbackTried = true;
-        QStringList candidates = PipwReviewIndex::bundled().fallbackFilenames(m_phone);
+        QStringList candidates = m_network.reviewIndex().fallbackFilenames(m_phone);
         for (const QString &visited : m_visited)
             candidates.removeAll(QUrl(visited).fileName());
         if (!candidates.isEmpty()) {
@@ -341,16 +400,16 @@ void PipwBackgroundDownloader::reject(const QString &message)
             }
         }
     }
-    completeFailure(message);
+    completeFailure(stage, message);
 }
 
-void PipwBackgroundDownloader::completeFailure(const QString &message)
+void PipwBackgroundDownloader::completeFailure(const QString &stage, const QString &message)
 {
     cancel();
-    emit failed(message);
+    emit failed(stage, message);
 }
 
 void PipwBackgroundDownloader::rejectDecodedImage()
 {
-    reject(tr("Unable to load the background image. Please try another image."));
+    reject("decode", tr("Unable to load the background image. Please try another image."));
 }

@@ -23,13 +23,19 @@ class NvComputer
 {
     friend class PcMonitorThread;
     friend class ComputerManager;
+    friend class PendingAddTask;
     friend class PendingQuitTask;
 
 private:
     void sortAppList();
 
     bool updateAppList(QVector<NvApp> newAppList);
+    bool isWanAddress(const QString& address) const;
 
+    // Successful direct connection endpoints used for self-host detection.
+    QStringList m_DirectAddresses;
+    QString m_LegacyLocalAddress;
+    bool m_IsSelfHost = false;
     bool pendingQuit;
 
 public:
@@ -137,12 +143,16 @@ public:
 
     // Synchronization
     mutable CopySafeReadWriteLock lock;
+    // Stable across snapshots, distinct when a deleted UUID is added again.
+    quint64 instanceId() const { return m_InstanceId; }
 
     // Static methods for pairname management
     static void savePairname(const QString& uuid, const QString& pairname);
     static QString getPairname(const QString& uuid);
 
 private:
+    static quint64 nextInstanceId();
+    quint64 m_InstanceId = nextInstanceId();
     uint16_t externalPort;
     QVector<NvAddress> m_TestedAddresses;
     mutable bool m_HasActiveAddressReachability = false;

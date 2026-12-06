@@ -37,6 +37,39 @@ void SdlInputHandler::notifyMouseLeave()
     }
 }
 
+void SdlInputHandler::releaseRemoteMouseButtons(uint32_t sdlButtonMask)
+{
+    if (sdlButtonMask == 0) {
+        return;
+    }
+
+    const struct {
+        Uint32 sdlBit;
+        int remoteButton;
+    } buttons[] = {
+        { SDL_BUTTON_LMASK, BUTTON_LEFT },
+        { SDL_BUTTON_MMASK, BUTTON_MIDDLE },
+        { SDL_BUTTON_RMASK, BUTTON_RIGHT },
+        { SDL_BUTTON_X1MASK, BUTTON_X1 },
+        { SDL_BUTTON_X2MASK, BUTTON_X2 },
+    };
+
+    for (const auto& entry : buttons) {
+        if ((sdlButtonMask & entry.sdlBit) == 0) {
+            continue;
+        }
+        int remoteButton = entry.remoteButton;
+        if (m_SwapMouseButtons) {
+            if (remoteButton == BUTTON_RIGHT) {
+                remoteButton = BUTTON_LEFT;
+            } else if (remoteButton == BUTTON_LEFT) {
+                remoteButton = BUTTON_RIGHT;
+            }
+        }
+        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, remoteButton);
+    }
+}
+
 void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
 {
     int button;
@@ -311,8 +344,7 @@ bool SdlInputHandler::isMouseInVideoRegion(int mouseX, int mouseY, const SDL_Rec
 
 void SdlInputHandler::updatePointerRegionLock()
 {
-    // Pointer region lock is irrelevant in relative mouse mode
-    if (SDL_GetRelativeMouseMode()) {
+    if (m_Window == nullptr) {
         return;
     }
 
@@ -341,28 +373,25 @@ void SdlInputHandler::updatePointerRegionLock()
             m_MouseMode, m_PointerRegionLockMode, defaultFullscreenLock);
     }
 
-    // If region lock is enabled, grab the cursor so it can't accidentally leave our window.
-    if (isCaptureActive() && m_PointerRegionLockActive) {
+    const bool captured = isCaptureActive();
+    const bool absolute = isAbsoluteMouseMode();
+    const bool lockToVideo = captured && absolute && m_PointerRegionLockActive;
 #if SDL_VERSION_ATLEAST(2, 0, 18)
+    if (lockToVideo) {
         const SDL_Rect region = getVideoRegion();
-
-        // SDL 2.0.18 lets us lock the cursor to a specific region
         SDL_SetWindowMouseRect(m_Window, &region);
-#elif SDL_VERSION_ATLEAST(2, 0, 15)
-        // SDL 2.0.15 only lets us lock the cursor to the whole window
-        SDL_SetWindowMouseGrab(m_Window, SDL_TRUE);
-#else
-        SDL_SetWindowGrab(m_Window, SDL_TRUE);
-#endif
-    }
-    else {
-        // Allow the cursor to leave the bounds of our video region or window
-#if SDL_VERSION_ATLEAST(2, 0, 18)
+    } else {
         SDL_SetWindowMouseRect(m_Window, nullptr);
-#elif SDL_VERSION_ATLEAST(2, 0, 15)
-        SDL_SetWindowMouseGrab(m_Window, SDL_FALSE);
-#else
-        SDL_SetWindowGrab(m_Window, SDL_FALSE);
-#endif
     }
+    const bool grabWindow = captured && !absolute;
+#else
+    const bool grabWindow = (captured && !absolute) || lockToVideo;
+#endif
+    // Relative input needs a window grab with either native or fallback capture.
+    // Use the mouse-only API where available so this does not change the key policy.
+#if SDL_VERSION_ATLEAST(2, 0, 15)
+    SDL_SetWindowMouseGrab(m_Window, grabWindow ? SDL_TRUE : SDL_FALSE);
+#else
+    SDL_SetWindowGrab(m_Window, grabWindow ? SDL_TRUE : SDL_FALSE);
+#endif
 }

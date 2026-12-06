@@ -30,7 +30,9 @@ PortableUpdateInstaller::PortableUpdateInstaller(QObject *parent) :
 
 bool PortableUpdateInstaller::supportsInAppUpdate() const
 {
-#if defined(Q_OS_WIN32)
+#if defined(MOONLIGHT_UU_CUSTOM_PORTABLE)
+    return false;
+#elif defined(Q_OS_WIN32)
     return isPortableInstall() &&
             !getPortableUpdaterExecutable().isEmpty();
 #elif defined(Q_OS_DARWIN)
@@ -47,6 +49,13 @@ bool PortableUpdateInstaller::supportsInAppUpdate() const
 
 void PortableUpdateInstaller::installUpdate(const QString& url, const QString& expectedDigest)
 {
+#if defined(MOONLIGHT_UU_CUSTOM_PORTABLE)
+    Q_UNUSED(url)
+    Q_UNUSED(expectedDigest)
+    qInfo() << "PortableUpdateInstaller blocked in custom portable build";
+    emit onPortableUpdateFailed(tr("定制便携版已禁用官方覆盖更新，请使用本项目部署脚本升级。"));
+    return;
+#endif
     if (!supportsInAppUpdate()) {
         emit onPortableUpdateFailed(tr("In-app update is not supported for this installation."));
         return;

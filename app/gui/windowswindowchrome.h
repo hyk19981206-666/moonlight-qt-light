@@ -37,7 +37,13 @@ public:
     Q_INVOKABLE void toggleMaximized();
     Q_INVOKABLE void close();
 
+#ifdef Q_OS_WIN32
+    static void applyCornerPreference(WId windowId, bool fullscreen);
+#endif
     bool nativeEventFilter(const QByteArray& eventType, void* message, NativeEventResult* result) override;
+
+protected:
+    bool eventFilter(QObject* object, QEvent* event) override;
 
 signals:
     void windowChanged();
@@ -54,5 +60,6 @@ private:
     WId m_WindowId = 0;
     bool m_Installed = false;
     bool m_Maximized = false;
+    bool m_Fullscreen = false;
     bool m_StateUpdatePending = false;
 };

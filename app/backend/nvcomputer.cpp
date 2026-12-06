@@ -6,6 +6,13 @@
 #include <QHostInfo>
 #include <QNetworkInterface>
 #include <QNetworkProxy>
+#include <atomic>
+
+quint64 NvComputer::nextInstanceId()
+{
+    static std::atomic<quint64> next{0};
+    return ++next;
+}
 
 #define SER_NAME "hostname"
 #define SER_UUID "uuid"
@@ -23,6 +30,9 @@
 #define SER_CUSTOMNAME "customname"
 #define SER_PHYSICALDISPLAYMODE "physicaldisplaymode"
 #define SER_NVIDIASOFTWARE "nvidiasw"
+#define SER_DIRECTADDRS "directaddresses"
+#define SER_LEGACYLOCALADDR "legacylocaladdress"
+#define SER_SELFHOST "selfhost"
 
 NvComputer::NvComputer(QSettings& settings)
 {
@@ -42,6 +52,24 @@ NvComputer::NvComputer(QSettings& settings)
                                     settings.value(SER_MANUALPORT, QVariant(DEFAULT_HTTP_PORT)).toUInt());
     this->serverCert = QSslCertificate(settings.value(SER_SRVCERT).toByteArray());
     this->isNvidiaServerSoftware = settings.value(SER_NVIDIASOFTWARE).toBool();
+    this->m_IsSelfHost = settings.value(SER_SELFHOST).toBool();
+    if (settings.contains(SER_DIRECTADDRS)) {
+        this->m_DirectAddresses = settings.value(SER_DIRECTADDRS).toStringList();
+        this->m_LegacyLocalAddress = settings.value(SER_LEGACYLOCALADDR).toString();
+    }
+    else {
+        // Manual and mDNS IPv6 endpoints have a known source in the legacy
+        // schema. localaddress could also have come from serverinfo's LocalIP.
+        if (!manualAddress.isNull() && !isWanAddress(manualAddress.address())) {
+            this->m_DirectAddresses.append(manualAddress.address());
+        }
+        if (!ipv6Address.isNull() && !isWanAddress(ipv6Address.address())) {
+            this->m_DirectAddresses.append(ipv6Address.address());
+        }
+        if (manualAddress.isNull() && !localAddress.isNull() && !isWanAddress(localAddress.address())) {
+            this->m_LegacyLocalAddress = localAddress.address();
+        }
+    }
 
     int appCount = settings.beginReadArray(SER_APPLIST);
     this->appList.reserve(appCount);
@@ -66,6 +94,21 @@ NvComputer::NvComputer(QSettings& settings)
     this->isSupportedServerVersion = true;
     this->externalPort = this->remoteAddress.port();
     this->activeHttpsPort = 0;
+}
+
+// Caller synchronizes access to remoteAddress.
+bool NvComputer::isWanAddress(const QString& address) const
+{
+    if (remoteAddress.isNull()) {
+        return false;
+    }
+    if (address.compare(remoteAddress.address(), Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    const QHostAddress ip(address);
+    const QHostAddress wan(remoteAddress.address());
+    return !ip.isNull() && !wan.isNull() && ip.scopeId() == wan.scopeId() &&
+            ip.isEqual(wan, QHostAddress::ConvertV4MappedToIPv4);
 }
 
 void NvComputer::setRemoteAddress(QHostAddress address)
@@ -96,6 +139,9 @@ void NvComputer::serialize(QSettings& settings, bool serializeApps) const
     settings.setValue(SER_MANUALPORT, manualAddress.port());
     settings.setValue(SER_SRVCERT, serverCert.toPem());
     settings.setValue(SER_NVIDIASOFTWARE, isNvidiaServerSoftware);
+    settings.setValue(SER_DIRECTADDRS, m_DirectAddresses);
+    settings.setValue(SER_LEGACYLOCALADDR, m_LegacyLocalAddress);
+    settings.setValue(SER_SELFHOST, m_IsSelfHost);
 
     // Avoid deleting an existing applist if we couldn't get one
     if (!appList.isEmpty() && serializeApps) {
@@ -117,7 +163,8 @@ bool NvComputer::isEqualSerialized(const NvComputer &that) const
            this->remoteAddress == that.remoteAddress && this->ipv6Address == that.ipv6Address &&
            this->manualAddress == that.manualAddress && this->serverCert == that.serverCert &&
            this->isNvidiaServerSoftware == that.isNvidiaServerSoftware &&
-           this->appList == that.appList;
+           this->appList == that.appList && this->m_DirectAddresses == that.m_DirectAddresses &&
+           this->m_LegacyLocalAddress == that.m_LegacyLocalAddress && this->m_IsSelfHost == that.m_IsSelfHost;
 }
 
 void NvComputer::sortAppList()
@@ -173,7 +220,10 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
 
     // We can get an IPv4 loopback address if we're using the GS IPv6 Forwarder
     this->localAddress = NvAddress(NvHTTP::getXmlString(serverInfo, "LocalIP"), http.httpPort());
-    if (this->localAddress.address().startsWith("127.")) {
+    const QHostAddress localIp(this->localAddress.address());
+    const auto localV4 = localIp.toIPv4Address();
+    if (localIp.isLoopback() || (localV4 >> 24) == 127 ||
+            this->localAddress.address().compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0) {
         this->localAddress = NvAddress();
     }
 

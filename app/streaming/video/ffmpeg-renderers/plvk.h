@@ -139,6 +139,7 @@ private:
     bool m_HasPendingSwapchainFrame = false;
     
     bool m_IgnoreAspectRatio = false;
+    std::atomic<int> m_TopViewportInsetPx { 0 };
 
     // Overlay state
     SDL_SpinLock m_OverlayLock = 0;

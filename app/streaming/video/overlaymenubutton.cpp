@@ -1,4 +1,6 @@
 #include "overlaymenubutton.h"
+#include "streamviewportgeometry.h"
+#include "uuiconrenderer.h"
 
 #include <QGuiApplication>
 #include <QScreen>
@@ -295,12 +297,71 @@ void OverlayMenuButton::detachNativeEventMonitor()
 }
 #endif
 
+void OverlayMenuButton::setFullscreenEdgeMode(bool enabled)
+{
+    if (m_FullscreenEdgeMode == enabled) {
+        return;
+    }
+    m_FullscreenEdgeMode = enabled;
+    m_Expanded = false;
+    if (m_ParentGeometry.isValid()) {
+        repositionTo(m_ParentGeometry.x(), m_ParentGeometry.y(),
+                     m_ParentGeometry.width(), m_ParentGeometry.height());
+    }
+}
+
+void OverlayMenuButton::setExpanded(bool expanded)
+{
+    if (!m_FullscreenEdgeMode) {
+        return;
+    }
+    const bool effective = expanded || m_MenuOpen;
+    if (m_Expanded == effective) {
+        return;
+    }
+    m_Expanded = effective;
+    setOpacity(m_Expanded ? 0.94 : 0.72);
+    if (m_ParentGeometry.isValid()) {
+        const QRect targetRect = StreamViewportGeometry::floatingBallLogicalRect(
+            m_ParentGeometry, m_Expanded);
+        if (targetRect.isValid() && targetRect != geometry()) {
+            setGeometry(targetRect);
+        }
+    }
+    requestButtonUpdate();
+}
+
+void OverlayMenuButton::setMenuOpenState(bool open)
+{
+    if (m_MenuOpen == open) {
+        return;
+    }
+    m_MenuOpen = open;
+    if (m_FullscreenEdgeMode) {
+        setExpanded(m_MenuOpen || m_Hovered);
+    }
+    requestButtonUpdate();
+}
+
 void OverlayMenuButton::repositionTo(int parentX, int parentY, int parentW, int parentH)
 {
     const QRect newParentGeometry(parentX, parentY, parentW, parentH);
     const QRect previousParentGeometry = m_ParentGeometry;
     const QPoint previousPosition = position();
     m_ParentGeometry = newParentGeometry;
+
+    if (m_FullscreenEdgeMode) {
+        const QRect edgeRect = StreamViewportGeometry::floatingBallLogicalRect(
+            m_ParentGeometry, m_Expanded);
+        if (edgeRect.isValid()) {
+            setGeometry(edgeRect);
+        }
+        setOpacity(m_Expanded ? 0.92 : 0.65);
+        if (m_ButtonVisible.load(std::memory_order_acquire)) {
+            requestEventProcessing();
+        }
+        return;
+    }
 
     QPoint newPosition;
     if (m_InputSource != InputSource::None) {
@@ -452,6 +513,11 @@ void OverlayMenuButton::updateInteraction(const QPoint& globalPosition)
         return;
     }
 
+    if (m_FullscreenEdgeMode) {
+        // Fullscreen edge floating ball stays pinned to the top-left edge.
+        return;
+    }
+
     const QPoint delta = globalPosition - m_PressGlobalPosition;
     if (!m_Dragging &&
             delta.manhattanLength() >= QGuiApplication::styleHints()->startDragDistance()) {
@@ -488,9 +554,15 @@ void OverlayMenuButton::finishInteraction(const QPoint& globalPosition)
     cancelInteraction();
 
     if (activate && m_ClickCallback) {
-        // Touch input has no reliable QCursor position, so it must not use
-        // mouse-hover auto-close checks after opening the menu.
-        m_ClickCallback(globalPosition, source == InputSource::Mouse);
+        if (m_FullscreenEdgeMode && m_ParentGeometry.isValid()) {
+            // Anchor fullscreen menu at (52, 4) dp relative to the stream screen.
+            m_ClickCallback(StreamViewportGeometry::floatingMenuAnchorLogical(m_ParentGeometry),
+                            false);
+        } else {
+            // Touch input has no reliable QCursor position, so it must not use
+            // mouse-hover auto-close checks after opening the menu.
+            m_ClickCallback(globalPosition, source == InputSource::Mouse);
+        }
     }
 }
 
@@ -545,6 +617,42 @@ void OverlayMenuButton::paintOverlay(QPainter& p)
     p.fillRect(0, 0, w, h, Qt::transparent);
     p.setCompositionMode(QPainter::CompositionMode_SourceOver);
 
+    if (m_FullscreenEdgeMode) {
+        if (!m_Expanded) {
+            // Collapsed 12x44 dp left-edge translucent pill flush with screen edge.
+            QPainterPath pill;
+            pill.addRoundedRect(QRectF(-6.0, 1.0, w + 5.0, h - 2.0), 6.0, 6.0);
+            p.fillPath(pill, QColor(0xFF, 0xFF, 0xFF, 224));
+            p.setPen(QPen(QColor(0xD5, 0xD9, 0xDF, 210), 1.0));
+            p.drawPath(pill);
+
+            // Centered vertical accent grip indicator (3x20 dp).
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(0x3B, 0x7E, 0xEF, 220));
+            p.drawRoundedRect(QRectF((w - 3.0) / 2.0 + 1.0, (h - 20.0) / 2.0, 3.0, 20.0), 1.5, 1.5);
+        } else {
+            // Expanded 44x44 dp rounded white control-center floating ball.
+            QPainterPath card;
+            card.addRoundedRect(QRectF(1.0, 1.0, w - 2.0, h - 2.0), 12.0, 12.0);
+            const QColor fill = m_MenuOpen ? QColor(0xDE, 0xEF, 0xFF, 246)
+                                           : QColor(0xFF, 0xFF, 0xFF, 244);
+            const QColor border = m_MenuOpen ? QColor(0x3B, 0x7E, 0xEF, 240)
+                                             : QColor(0xD5, 0xD9, 0xDF, 230);
+            p.fillPath(card, fill);
+            p.setPen(QPen(border, 1.0));
+            p.drawPath(card);
+
+            const QColor iconColor = m_MenuOpen ? QColor(0x3B, 0x7E, 0xEF)
+                                                : QColor(0x19, 0x1A, 0x1C);
+            UuIconRenderer::drawSvgIcon(
+                p,
+                UuIconRenderer::uuIconPath(QStringLiteral("control-center")),
+                QRect((w - 20) / 2, (h - 20) / 2, 20, 20),
+                iconColor);
+        }
+        return;
+    }
+
     qreal cx = w / 2.0;
     qreal cy = h / 2.0;
     qreal bgRadius = qMin(w, h) / 2.0 - 1.0;
@@ -579,12 +687,16 @@ void OverlayMenuButton::mouseMoveEvent(QMouseEvent* event)
 {
     if (!m_Hovered) {
         m_Hovered = true;
-        setOpacity(0.95);
-        requestButtonUpdate();
+        if (m_FullscreenEdgeMode) {
+            setExpanded(true);
+        } else {
+            setOpacity(0.95);
+            requestButtonUpdate();
+        }
     }
 
     if (m_InputSource == InputSource::None) {
-        setCursor(Qt::OpenHandCursor);
+        setCursor(m_FullscreenEdgeMode ? Qt::PointingHandCursor : Qt::OpenHandCursor);
         return;
     }
 
@@ -712,10 +824,20 @@ void OverlayMenuButton::touchEvent(QTouchEvent* event)
 
 bool OverlayMenuButton::event(QEvent* ev)
 {
-    if (ev->type() == QEvent::Leave) {
+    if (ev->type() == QEvent::Enter && m_FullscreenEdgeMode) {
+        m_Hovered = true;
+        setExpanded(true);
+    }
+    else if (ev->type() == QEvent::Leave) {
         m_Hovered = false;
-        setOpacity(0.35);
-        requestButtonUpdate();
+        if (m_FullscreenEdgeMode) {
+            if (m_InputSource == InputSource::None && !m_MenuOpen) {
+                setExpanded(false);
+            }
+        } else {
+            setOpacity(0.35);
+            requestButtonUpdate();
+        }
     }
     else if (ev->type() == QEvent::UngrabMouse && m_InputSource == InputSource::Mouse) {
         cancelInteraction();

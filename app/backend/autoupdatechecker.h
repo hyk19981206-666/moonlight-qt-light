@@ -10,10 +10,12 @@ class PortableUpdateInstaller;
 class AutoUpdateChecker : public QObject
 {
     Q_OBJECT
+    Q_PROPERTY(bool customPortableUpdatesDisabled READ isCustomPortableUpdatesDisabled CONSTANT)
 public:
     explicit AutoUpdateChecker(QObject *parent = nullptr);
 
     Q_INVOKABLE void start();
+    Q_INVOKABLE bool isCustomPortableUpdatesDisabled() const;
     Q_INVOKABLE bool supportsUpdateCheck() const;
     // Returns true only when a new check was started.
     Q_INVOKABLE bool checkForUpdates();

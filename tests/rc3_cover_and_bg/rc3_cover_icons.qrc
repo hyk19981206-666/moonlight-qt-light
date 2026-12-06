@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="res/uu/icons/arrow-right.svg">../../app/res/uu/icons/arrow-right.svg</file>
+        <file alias="res/uu/icons/wallpaper.svg">../../app/res/uu/icons/wallpaper.svg</file>
+    </qresource>
+</RCC>

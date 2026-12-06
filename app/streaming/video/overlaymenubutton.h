@@ -48,6 +48,15 @@ public:
     void setClickCallback(ClickCallback cb) { m_ClickCallback = std::move(cb); }
     void setEventWakeCallback(EventWakeCallback cb);
 
+    // Fullscreen top-left edge floating ball mode:
+    // collapsed 12x44 dp pill flush with the left edge, expanded 44x44 dp
+    // on hover/dwell, anchoring the menu at (52, 4) dp.
+    void setFullscreenEdgeMode(bool enabled);
+    bool isFullscreenEdgeMode() const { return m_FullscreenEdgeMode; }
+    void setExpanded(bool expanded);
+    bool isExpanded() const { return m_Expanded; }
+    void setMenuOpenState(bool open);
+
     /**
      * Reposition the button relative to the given Qt logical parent rect,
      * resolving a remembered relative position against the latest bounds.
@@ -118,6 +127,9 @@ private:
     mutable std::mutex m_EventWakeCallbackMutex;
     OverlayEventWakeState m_EventWakeState;
     bool m_Hovered;
+    bool m_FullscreenEdgeMode = false;
+    bool m_Expanded = false;
+    bool m_MenuOpen = false;
     std::atomic_bool m_ButtonVisible;
     bool m_Dragging;
     InputSource m_InputSource;
